@@ -1,0 +1,9 @@
+sample_id,fastq,fastq2,condition,trimmed_fastq,trimmed_fastq2
+SRR2532319,/Data_tesis/SRR2532319_1.fastq.gz,/Data_tesis/SRR2532319_2.fastq.gz,basalA,,
+SRR2532334,/Data_tesis/SRR2532334_1.fastq.gz,/Data_tesis/SRR2532334_2.fastq.gz,basalA,,
+SRR2532335,/Data_tesis/SRR2532335_1.fastq.gz,/Data_tesis/SRR2532335_2.fastq.gz,basalA,,
+SRR2532341,/Data_tesis/SRR2532341_1.fastq.gz,/Data_tesis/SRR2532341_2.fastq.gz,basalA,,
+SRR2532342,/Data_tesis/SRR2532342_1.fastq.gz,/Data_tesis/SRR2532342_2.fastq.gz,basalA,,
+SRR2532343,/Data_tesis/SRR2532343_1.fastq.gz,/Data_tesis/SRR2532343_2.fastq.gz,basalA,,
+SRR2532351,/Data_tesis/SRR2532351_1.fastq.gz,/Data_tesis/SRR2532351_2.fastq.gz,basalA,,
+SRR2532372,/Data_tesis/SRR2532372_1.fastq.gz,/Data_tesis/SRR2532372_2.fastq.gz,basalA,,

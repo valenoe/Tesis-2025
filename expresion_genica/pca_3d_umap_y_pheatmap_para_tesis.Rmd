@@ -1,0 +1,1015 @@
+---
+title: "pca_umap_DE_tesis"
+author: "Valery Chaparro"
+date: "2025-09-22"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# RLOG
+## Procesamiento de datos de expresión génica con Salmon y DESeq2
+
+Este documento presenta el flujo de trabajo para procesar datos de conteos de genes generados por Salmon, prepararlos para el análisis de expresión diferencial, y realizar la normalización y filtrado necesarios antes del análisis con DESeq2. Además, incluye visualizaciones mediante PCA y UMAP para explorar patrones en los datos.
+
+
+
+## Configuración inicial y carga de librerías
+
+En este primer paso, cargamos todas las librerías necesarias para nuestro análisis. Estas librerías nos permitirán realizar la importación de datos, el preprocesamiento, el análisis diferencial y las visualizaciones.
+
+```{r}
+# --- Código PCA (Tu script hasta la generación de 'rlg') ---
+library(ggplot2)
+library(DESeq2)
+library(tidyverse)
+library(SummarizedExperiment) # Para acceder a assay() y colData()
+library(htmlwidgets)
+library(plotly)
+# Cargar librerías necesarias para UMAP y manejo de datos
+library(uwot)       # Para umap() - más rápido y mantenido que 'umap' package
+library(dplyr)       # Para %>% y manipulación de dataframes
+#library(webshot2)
+library(ggrepel)
+library(pheatmap)
+library(RColorBrewer)
+library(grid)
+library(matrixStats)
+library(dplyr)
+```
+## Definición de archivos de entrada
+
+Primero, definimos los archivos de conteos de Salmon que utilizaremos para cada una de nuestras condiciones experimentales. Estos archivos contienen conteos de genes normalizados por longitud generados por el brazo  Salmon del pipeline. 
+```{r}
+# Lista de archivos de Salmon
+salmon_files <- list(
+  "KO_U5A" = "../salmon.merged.gene_counts_length_scaled_A.tsv",
+  "KO_U5B" = "../salmon.merged.gene_counts_length_scaled_B.tsv",
+  "KO_U5D" = "../salmon.merged.gene_counts_length_scaled_D.tsv",
+  "KO_U5E" = "../salmon.merged.gene_counts_length_scaled_E.tsv",
+  "KO_U5F" = "../salmon.merged.gene_counts_length_scaled_F.tsv"
+)
+
+## Diccionarios ES/EN para PCA y UMAP
+pca_umap_text <- list(
+  es = list(
+    pca_title = "Estructura global de la expresión génica (PCA 3D)",
+    axis_pc   = function(k, pv) paste0("PC", k, " (", pv, "%)"),
+    legend    = "Condiciones",
+    umap_title= "Proyección UMAP de Expresión Génica",
+    umap_x    = "Componente UMAP 1",
+    umap_y    = "Componente UMAP 2",
+    log_hdr   = function(ng, nn) sprintf("\n--- Ejecutando UMAP con %d genes y %d vecinos ---\n", ng, nn),
+    log_var   = function(ng, pct) sprintf("Los %d genes más variables representan %.2f%% de la varianza total\n", ng, pct)
+  ),
+  en = list(
+    pca_title = "Global structure of gene expression (PCA 3D)",
+    axis_pc   = function(k, pv) paste0("PC", k, " (", pv, "%)"),
+    legend    = "Conditions",
+    umap_title= "UMAP projection of gene expression",
+    umap_x    = "UMAP component 1",
+    umap_y    = "UMAP component 2",
+    log_hdr   = function(ng, nn) sprintf("\n--- Running UMAP with %d genes and %d neighbors ---\n", ng, nn),
+    log_var   = function(ng, pct) sprintf("Top %d variable genes explain %.2f%% of total variance\n", ng, pct)
+  )
+)
+
+```
+
+## Lectura y preprocesamiento de datos
+
+En este paso, leemos cada archivo TSV, identificamos las columnas de control y experimentales, y preparamos matrices de conteo para cada condición. Implementamos precauciones como la detección de genes duplicados y aseguramos que solo se incluyan columnas numéricas en los análisis. Este preprocesamiento es crucial para garantizar que los datos estén correctamente formateados para DESeq2.
+
+```{r}
+# Leer todos los archivos TSV
+salmon_data_list <- lapply(names(salmon_files), function(condition) {
+  file <- salmon_files[[condition]]
+  # Especificar tipos de columna puede prevenir problemas
+  data <- read_tsv(file, show_col_types = FALSE) # Ocultar mensajes
+  
+  # Separar columnas de control y condición experimental
+  ctrl_cols <- grep("CTRL", names(data), value = TRUE)
+  # Identificar columnas que NO son 'gene_id' y NO son 'CTRL' como experimentales
+  exp_cols <- setdiff(names(data)[!grepl("^gene_id$", names(data), ignore.case = TRUE)], ctrl_cols)
+  
+  # Seleccionar columnas: solo CTRL si es KO_U5A (o el primer archivo), sino solo exp_cols
+  if (condition == names(salmon_files)[1]) { # Más general, usa el primer elemento de la lista
+    selected_cols <- c("gene_id", ctrl_cols, exp_cols)
+  } else {
+    selected_cols <- c("gene_id", exp_cols)  # Sin CTRL
+  }
+  
+  # Filtrar columnas que realmente existen en el dataframe
+  selected_cols_exist <- intersect(selected_cols, names(data))
+  data_subset <- data[, selected_cols_exist]
+  
+  # Manejo de IDs duplicados (agregando por suma, como precaución)
+  if(any(duplicated(data_subset$gene_id))) {
+    cat("d\n")
+    warning(paste("Gene IDs duplicados encontrados en:", condition, "- Agrupando por suma."))
+    data_subset <- data_subset %>%
+      group_by(gene_id) %>%
+      # Asegurarse de sumar solo columnas numéricas
+      summarise(across(where(is.numeric), sum), .groups = 'drop') %>%
+      ungroup() # Asegurar desagrupar completamente
+  }
+  
+  data_matrix <- data_subset %>%
+    # Asegurar que no haya NAs en gene_id antes de poner como rownames
+    filter(!is.na(gene_id)) %>%
+    column_to_rownames(var = "gene_id") %>%
+    # Seleccionar solo columnas numéricas para la matriz
+    select(where(is.numeric)) %>%
+    as.matrix()
+  
+  return(data_matrix)
+})
+```
+
+
+## Preparación de información de muestras
+
+Extraemos la información sobre las muestras (nombres y condiciones) para construir el marco de datos colData que DESeq2 necesita. Este marco de datos establece la relación entre cada muestra y su condición experimental, lo que es esencial para el análisis diferencial posterior.
+```{r}
+# Nombres de las condiciones y muestras
+sample_info_list <- lapply(names(salmon_files), function(condition) {
+  file <- salmon_files[[condition]]
+  data <- read_tsv(file, show_col_types = FALSE)
+  
+  ctrl_cols <- grep("CTRL", names(data), value = TRUE)
+  exp_cols <- setdiff(names(data)[!grepl("^gene_id$", names(data), ignore.case = TRUE)], ctrl_cols)
+  exp_cols <- intersect(exp_cols, names(data)[sapply(data, is.numeric)]) # Asegurar que son columnas numéricas
+  
+  if (condition == names(salmon_files)[1]) {
+    samples <- c(ctrl_cols, exp_cols)
+    conditions <- c(rep("CTRL", length(ctrl_cols)), rep(condition, length(exp_cols)))
+  } else {
+    samples <- exp_cols
+    conditions <- rep(condition, length(exp_cols))
+  }
+  # Crear dataframe solo si hay muestras
+  if(length(samples) > 0) {
+    data.frame(sample = samples, condition = conditions)
+  } else {
+    NULL # Devolver NULL si no hay muestras (p.e., archivo vacío o mal formato)
+  }
+})
+```
+
+
+## Combinación de datos y preparación para DESeq2
+
+Combinamos los datos de todas las condiciones en una única matriz de conteos y aseguramos que solo se incluyan genes comunes a todos los archivos. También preparamos el dataframe colData necesario para DESeq2.
+```{r}
+
+# Combinar información de muestras (filtrando NULLs si los hubiera)
+sample_info <- do.call(rbind, Filter(Negate(is.null), sample_info_list))
+
+# Combinar counts - Asegurar que los genes comunes se usan y el orden de columnas es correcto
+gene_lists <- lapply(salmon_data_list, rownames)
+common_genes <- Reduce(intersect, gene_lists)
+
+# Filtrar matrices por genes comunes y reordenar columnas según sample_info
+combined_counts_list <- lapply(salmon_data_list, function(mat) mat[common_genes, , drop = FALSE])
+combined_counts <- do.call(cbind, combined_counts_list)
+combined_counts <- combined_counts[, sample_info$sample] # Ordenar columnas para que coincidan con sample_info
+
+# Limpiar NAs si existieran y redondear
+combined_counts[is.na(combined_counts)] <- 0
+count_matrix_int <- round(combined_counts)
+
+# Crear colData dataframe para DESeq2
+col_data_df <- data.frame(condition = factor(sample_info$condition))
+rownames(col_data_df) <- sample_info$sample
+
+```
+
+## Creación del objeto DESeq2, filtrado y normalización
+
+Creamos el objeto DESeqDataSet a partir de la matriz de conteos y el marco de datos colData. Luego aplicamos un filtrado estricto para eliminar genes con baja expresión y realizamos la normalización de varianza.
+
+### AQUÍ EMPIEZA DESEQ2, todo lo antrior es para poder unir los conteos de las 6 muestras (5 comparaciones )
+
+```{r}
+# Crear un objeto DESeqDataSet
+dds <- DESeqDataSetFromMatrix(
+  countData = count_matrix_int,
+  colData = col_data_df,
+  design = ~ condition
+)
+
+cat("Dimensiones DDS ANTES de filtrar:", dim(dds), "\n")
+
+# --- INICIO: FILTRADO ESTRICTO GENERALIZADO ---
+unique_conditions <- levels(dds$condition)
+count_matrix_filt <- counts(dds)
+min_count_threshold <- 10
+condition_pass_matrix <- sapply(unique_conditions, function(cond) {
+  samples_in_condition <- colnames(dds)[dds$condition == cond]
+  if (length(samples_in_condition) == 0) { return(rep(FALSE, nrow(count_matrix_filt))) }
+  counts_subset <- count_matrix_filt[, samples_in_condition, drop = FALSE]
+  apply(counts_subset >= min_count_threshold, 1, all)
+})
+keep <- apply(condition_pass_matrix, 1, any)
+dds_filtered <- dds[keep, ]
+cat("Dimensiones DDS DESPUÉS de filtrar:", dim(dds_filtered), "\n")
+cat("Número de genes eliminados:", sum(!keep), "\n")
+cat("Número de genes conservados:", sum(keep), "\n")
+dds <- dds_filtered
+# --- FIN: FILTRADO ESTRICTO GENERALIZADO ---
+# Guardar la matriz de conteos filtrada
+filtered_counts <- counts(dds)
+
+
+# Ejecutar el análisis completo de DESeq2
+    dds <- DESeq(dds)
+
+# Realizar transformación de varianza
+# Usar useT=TRUE puede ser más rápido si tienes muchos genes y pocas muestras
+rlg <- rlog(dds, blind = TRUE)
+
+
+
+```
+
+# ============================================================
+# --- Inicio: Código PCA Manual  ---
+# ============================================================
+
+## PCA manual para exploración personalizada
+
+En esta sección, implementamos nuestro propio análisis PCA para tener mayor control sobre los parámetros y poder explorar diferentes componentes. Primero cargamos la librería adicional necesaria para el cálculo de varianzas.
+```{r}
+library(matrixStats) # Para rowVars()
+
+```
+
+```{r}
+
+
+# 1. Definir cuántos genes usar (igual que el default de plotPCA)
+ntop <- 1500
+
+# 2. Extraer la matriz de datos transformados del objeto rlg
+rlog_matrix <- assay(rlg)
+
+# 3. Calcular la varianza para cada gen
+rv <- rowVars(rlog_matrix)
+
+# 4. Seleccionar los índices de los 'ntop' genes con mayor varianza
+select <- order(rv, decreasing = TRUE)[seq_len(min(ntop, length(rv)))]
+
+# 5. Subconjunto de la matriz rlog con los genes más variables
+rlog_top_genes <- rlog_matrix[select, ]
+
+# 6. Realizar PCA usando prcomp
+#    ¡Importante! prcomp espera muestras en filas y genes en columnas, así que transponemos t()
+pca_result <- prcomp(t(rlog_top_genes))
+#cat("PCs:",colnames(pca_result))
+
+# 7. Calcular el porcentaje de varianza explicado por cada PC
+percentVar <- round(100 * (pca_result$sdev^2 / sum(pca_result$sdev^2)))
+
+# 8. Crear un data frame con las coordenadas de los PCs que necesitas (PC1, PC3)
+#    y la información de la condición.
+pca_data_manual <- data.frame(
+  PC1 = pca_result$x[, 1],
+  PC2 = pca_result$x[, 2], # Podríamos incluir PC2 si quisiéramos
+  PC3 = pca_result$x[, 3], # ¡Aquí está PC3!
+  condition = colData(rlg)$condition, # Obtener condiciones del objeto rlg original
+  sample = colnames(rlg)             # Opcional: añadir nombres de muestra
+)
+pca_data_manual$sample_label <- pca_data_manual$sample  # usar SRR si no hay nombre
+
+pca_data_manual$condition_label <- factor(
+  gsub("_", " ", pca_data_manual$condition)
+  )
+
+# Total de columnas antes de selección
+#print(colnames(pca_result$x))
+
+# Verificar los nombres de las columnas (opcional)
+#print(colnames(pca_data_manual))
+# Verificar los niveles de condición (importante para colores)
+cat("condition\n")
+print(levels(pca_data_manual$condition))
+
+
+
+```
+# ============================
+# -------- PCA en 3D ---------
+# ============================
+```{r}
+
+# 
+# centroids <- pca_data_manual %>%
+#   group_by(condition_label) %>%
+#   summarise(
+#     PC1_center = mean(PC1),
+#     PC2_center = mean(PC2),
+#     PC3_center = mean(PC3),
+#     .groups = 'drop'
+#   )
+# 
+# pca_plot_3d <- plot_ly(
+#   data = pca_data_manual,
+#   x = ~PC1, y = ~PC2, z = ~PC3,
+#   color = ~condition_label,
+#   colors = c(
+#     "CTRL" = "#2E86AB",
+#     "KO U5A" = "#e25819",
+#     "KO U5B" = "#5a7172",
+#     "KO U5D" = "#02d539",
+#     "KO U5E" = "#6f18d7",
+#     "KO U5F" = "#eb4b93"
+#   ),
+#   type = "scatter3d",
+#   mode = "markers",
+#   hoverinfo = "text", 
+#   marker = list(size = 8.5, opacity = 0.95)
+# ) %>%
+#   layout(
+#     title = list(
+#       text = "Análisis de Componentes Principales - Expresión Génica",
+#       font = list(size = 16, family = "Arial, sans-serif"),
+#       x = 0.5,
+#       xanchor = "center"
+#     ),
+#     scene = list(
+#       xaxis = list(title = paste0("PC1 (", percentVar[1], "%)")),
+#       yaxis = list(title = paste0("PC2 (", percentVar[2], "%)")),
+#       zaxis = list(title = paste0("PC3 (", percentVar[3], "%)"))
+#     )
+#   )
+# 
+# # OPCIÓN A: Agregar un título por grupo (en el centroide)
+# for(i in 1:nrow(centroids)) {
+#   condition_name <- centroids$condition_label[i]
+#   color_value <- c(
+#     "CTRL" = "#2E86AB",
+#     "KO U5A" = "#e25819", 
+#     "KO U5B" = "#5a7172",
+#     "KO U5D" = "#02d539",
+#     "KO U5E" = "#6f18d7",
+#     "KO U5F" = "#eb4b93"
+#   )[condition_name]
+#   
+#   # Determinar posición del texto: KO U5F abajo, el resto arriba
+#   text_pos <- if(condition_name == "KO U5D") "bottom center" else "top center"
+#   
+#   pca_plot_3d <- pca_plot_3d %>%
+#     add_trace(
+#       x = centroids$PC1_center[i],
+#       y = centroids$PC2_center[i], 
+#       z = centroids$PC3_center[i],
+#       type = "scatter3d",
+#       mode = "text",
+#       text = condition_name,
+#       textfont = list(
+#         size = 12,
+#         family = "Arial, sans-serif",
+#         color = color_value  # Color que coincide con el grupo
+#       ),
+#       textposition = text_pos,
+#       marker = list(
+#         size = 0,
+#         opacity = 0,
+#         color = "rgba(0,0,0,0)"  # Completamente transparente
+#       ),
+#       showlegend = FALSE,
+#       hoverinfo = "skip"
+#     )
+# }
+# 
+# # Mostrar el plot
+# pca_plot_3d
+# 
+# saveWidget(pca_plot_3d, file = "TESIS_PCA_3D_plot_interactivo.html", selfcontained = TRUE)
+# #webshot2::webshot("TESIS_PCA_3D_plot_interactivo.html", file = "PCA_manual_3D_plot.pdf", delay = 3, )
+# #webshot2::webshot("TESIS_PCA_3D_plot_interactivo.html", file = "PCA_manual_3D_plot_screenshot.png", vwidth = 1000, vheight = 800, delay = 3, )
+# 
+
+```
+
+```{r}
+
+centroids <- pca_data_manual %>%
+  group_by(condition_label) %>%
+  summarise(
+    PC1_center = mean(PC1),
+    PC2_center = mean(PC2),
+    PC3_center = mean(PC3),
+    .groups = 'drop'
+  )
+
+# --- Ajustes de estilo y utilidades para 3D ---
+
+# 1) Rangos por eje para calcular desplazamientos "en unidades de datos"
+xr <- range(pca_data_manual$PC1); xspan <- diff(xr)
+yr <- range(pca_data_manual$PC2); yspan <- diff(yr)
+zr <- range(pca_data_manual$PC3); zspan <- diff(zr)
+
+# 2) Función para empujar etiqueta del centroide hacia afuera (desde el origen)
+#    offset_frac controla qué tan lejos va el texto (en fracción del rango de cada eje)
+offset_centroid <- function(x, y, z, offset_frac = 0.08) {
+  # Vector desde el origen hacia el centroide
+  vx <- ifelse(x == 0, 1e-6, x)
+  vy <- ifelse(y == 0, 1e-6, y)
+  vz <- ifelse(z == 0, 1e-6, z)
+  # Normalizar por el span de cada eje (para que el desplazamiento sea isotrópico visualmente)
+  nx <- vx / xspan
+  ny <- vy / yspan
+  nz <- vz / zspan
+  norm <- sqrt(nx^2 + ny^2 + nz^2)
+  nx <- nx / norm; ny <- ny / norm; nz <- nz / norm
+  # Convertir a unidades de datos multiplicando por el span y la fracción
+  dx <- nx * xspan * offset_frac
+  dy <- ny * yspan * offset_frac
+  dz <- nz * zspan * offset_frac
+  c(dx, dy, dz)
+}
+
+make_pca3d <- function(pca_data_manual, percentVar, lang = c("es","en")) {
+  lang <- match.arg(lang)
+# 3) Preparar colores consistentes con tu leyenda "bonita"
+pal <- c("CTRL"="#2E86AB","KO U5A"="#e25819","KO U5B"="#5a7172",
+         "KO U5D"="#02d539","KO U5E"="#6f18d7","KO U5F"="#eb4b93")
+# Asegura el mismo orden de niveles que ya definiste en condition_label
+
+
+pal_vec <- pal[levels(pca_data_manual$condition_label)]
+
+pal_border <- c("CTRL"="#266b88","KO U5A"="#b3410d","KO U5B"="#475959",
+         "KO U5D"="#03b632","KO U5E"="#470d8e","KO U5F"="#cf3f80")
+pal_vec_border <- pal_border[levels(pca_data_manual$condition_label)]
+
+# 4) Hovertext opcional (puedes quitarlo si no lo quieres)
+pca_data_manual$hover <- paste0(
+  "<b>", gsub("_"," ", pca_data_manual$sample), "</b><br>",
+  "Condición: ", as.character(pca_data_manual$condition_label), "<br>",
+  "PC1: ", round(pca_data_manual$PC1, 2), " (", percentVar[1], "%)<br>",
+  "PC2: ", round(pca_data_manual$PC2, 2), " (", percentVar[2], "%)<br>",
+  "PC3: ", round(pca_data_manual$PC3, 2), " (", percentVar[3], "%)"
+)
+
+# 5) Scatter principal (puntos)
+pca_plot_3d <- plot_ly(
+  data = pca_data_manual,
+  x = ~PC1, y = ~PC2, z = ~PC3,
+  color = ~condition_label,
+  colors = pal_vec,
+  type = "scatter3d",
+  mode = "markers",
+  hoverinfo = "text",
+  text = ~hover,
+  marker = list(
+    size = 6, 
+    opacity = 0.95 , 
+    line = list(
+      width = 1,       # grosor del borde
+      color =pal_vec_border[pca_data_manual$condition_label]    # color del borde
+      )
+      )
+)
+
+# 6) Etiquetas de centroides con desplazamiento real
+#    (para que no se monten sobre los puntos)
+for (i in seq_len(nrow(centroids))) {
+  cn <- as.character(centroids$condition_label[i])
+  cx <- centroids$PC1_center[i]
+  cy <- centroids$PC2_center[i]
+  cz <- centroids$PC3_center[i]
+
+  this_color <- unname(pal[cn])
+  
+  # Debajo del punto si es KO U5D
+  is_D <- identical(cn, "KO U5D")
+  text_pos <- if (is_D) "bottom center" else "top center"
+
+  pca_plot_3d <- pca_plot_3d %>%
+    add_trace(
+      x = cx, y = cy, z = cz,
+      type = "scatter3d",
+      mode = "text",
+      text = cn,
+      textposition = text_pos,
+      textfont = list(
+        size = 18,                   # << más grande
+        family = "Arial, sans-serif",
+        color = this_color
+      ),
+      showlegend = FALSE,
+      hoverinfo = "skip",
+      marker = list(
+        size = 0,
+        opacity = 0,
+        color = "rgba(0,0,0,0)",  # Completamente transparente
+        line  = list(width = 0)  # sin bordes
+      )
+    )
+}
+
+
+# 7) Layout: márgenes, fuentes más grandes, leyenda horizontal centrada, cámara y aspecto
+
+
+pca_plot_3d <- pca_plot_3d %>%
+    layout(
+      title = list(
+        text = pca_umap_text[[lang]]$pca_title,
+        font = list(
+          size = 24,           # más grande
+          family = "Arial Black, Arial, sans-serif",  # fuente más gruesa
+          color = "#2c3e50"    # color más oscuro (azul-gris oscuro)
+        ),
+        x = 0.5, 
+        xanchor = "center"
+      ),
+      legend = list(
+        orientation = "h", 
+        x = 0.5, 
+        xanchor = "center", 
+        y = -0.1, 
+        yanchor = "top", 
+        font = list(size = 14)
+      ),
+      scene = list(
+        xaxis = list(
+          title = list(
+            text = pca_umap_text[[lang]]$axis_pc(1, percentVar[1]),
+            font = list(
+              size = 16,
+              family = "Arial, sans-serif",
+              color = "#2c3e50"  # más oscuro
+            )
+          ),
+          tickfont = list(
+            size = 12,
+            color = "#34495e"    # texto de números más oscuro
+          ),
+          linecolor = "#2c3e50", # líneas del eje más oscuras
+          gridcolor = "#bdc3c7"  # grid más sutil
+        ),
+        yaxis = list(
+          title = list(
+            text = pca_umap_text[[lang]]$axis_pc(2, percentVar[2]),
+            font = list(
+              size = 16,
+              family = "Arial, sans-serif", 
+              color = "#2c3e50"
+            )
+          ),
+          tickfont = list(
+            size = 12,
+            color = "#34495e"
+          ),
+          linecolor = "#2c3e50",
+          gridcolor = "#bdc3c7"
+        ),
+        zaxis = list(
+          title = list(
+            text = pca_umap_text[[lang]]$axis_pc(3, percentVar[3]),
+            font = list(
+              size = 16,
+              family = "Arial, sans-serif",
+              color = "#2c3e50"
+            )
+          ),
+          tickfont = list(
+            size = 12,
+            color = "#34495e"
+          ),
+          linecolor = "#2c3e50",
+          gridcolor = "#bdc3c7"
+        ),
+        aspectmode = "data",
+        bgcolor = "white"      # fondo del área de plot blanco
+      ),
+      margin = list(l=10, r=10, b=80, t=70),
+      paper_bgcolor = "white",
+      plot_bgcolor = "white"
+    )
+
+
+# 8) Mostrar y guardar
+pca_plot_3d
+
+return(pca_plot_3d)
+}
+pca_plot_3d_es <- make_pca3d(pca_data_manual, percentVar, lang = "es")
+pca_plot_3d_en <- make_pca3d(pca_data_manual, percentVar, lang = "en")
+htmlwidgets::saveWidget(pca_plot_3d_es, file = "TESIS_PCA_3D_plot_interactivo_es_2.html", selfcontained = TRUE)
+htmlwidgets::saveWidget(pca_plot_3d_en, file = "TESIS_PCA_3D_plot_interactivo_en_2.html", selfcontained = TRUE)
+
+```
+
+# ============================================================
+# --- Inicio: Código UMAP ---
+# ============================================================
+
+## Análisis UMAP para visualización no lineal
+
+El Uniform Manifold Approximation and Projection (UMAP) es una técnica de reducción de dimensionalidad más moderna que puede capturar relaciones no lineales entre muestras. Cargamos las librerías necesarias para implementar UMAP.
+
+```{r}
+
+
+```
+
+### Función para análisis UMAP
+
+Creamos una función personalizada para ejecutar análisis UMAP con diferentes parámetros, lo que nos permite explorar sistemáticamente cómo distintas configuraciones afectan la visualización de nuestros datos.
+```{r}
+# Función para ejecutar UMAP con parámetros personalizables
+run_umap_analysis <- function(rlog_matrix, sample_data, n_top_genes = 1000, n_neighbors = 6, 
+                             min_dist = 0.1, random_seed = 123, my_colors = NULL, lang = c("es","en")) {
+   lang <- match.arg(lang)
+  
+  # Verificar si hay colores definidos, si no, usar colores por defecto
+  if (is.null(my_colors)) {
+    my_colors <- c(
+      "CTRL" = "#2E86AB",
+      "KO U5A" = "#e25819",
+      "KO U5B" = "#5a7172", 
+      "KO U5D" = "#02d539",
+      "KO U5E" = "#6f18d7",
+      "KO U5F" = "#eb4b93"
+    )
+  }
+  
+  cat(pca_umap_text[[lang]]$log_hdr(n_top_genes, n_neighbors))
+  
+  # Calcular la varianza por gen en los datos rlog
+  gene_variances <- rowVars(rlog_matrix)
+  
+  # Asegurarse de no pedir más genes de los que hay después del filtrado
+  n_top_genes <- min(n_top_genes, nrow(rlog_matrix))
+  cat("Usando los", n_top_genes, "genes más variables para UMAP.\n")
+  
+  # Obtener los índices de los N genes más variables
+  top_var_gene_indices <- head(order(gene_variances, decreasing = TRUE), n_top_genes)
+  
+  # Calcular la varianza total y el porcentaje que representan los genes seleccionados
+  total_variance <- sum(gene_variances)
+  selected_genes_variance <- sum(gene_variances[top_var_gene_indices])
+  variance_percentage <- (selected_genes_variance / total_variance) * 100
+    cat(pca_umap_text[[lang]]$log_var(n_top_genes, variance_percentage))
+  
+  # Subconjunto de la matriz rlog con los genes más variables
+  rlog_matrix_top_genes <- rlog_matrix[top_var_gene_indices, ]
+  
+  # Ejecutar UMAP (uwot espera muestras x genes, así que transponemos t())
+  set.seed(random_seed) # Para reproducibilidad
+  umap_result_genes <- uwot::umap(
+    t(rlog_matrix_top_genes),
+    n_neighbors = n_neighbors,
+    min_dist = min_dist,
+    metric = "euclidean",
+    verbose = TRUE
+  )
+  
+  # Preparar datos para ggplot
+  umap_plot_data_genes <- data.frame(
+    UMAP1 = umap_result_genes[, 1],
+    UMAP2 = umap_result_genes[, 2],
+    condition = sample_data$condition,
+    sample = rownames(sample_data)
+  )
+  umap_plot_data_genes$sample_label <- umap_plot_data_genes$sample  # usar el SRR si no hay nombre
+  
+  umap_plot_data_genes$condition_label <- factor(
+  gsub("_", " ", umap_plot_data_genes$condition)
+  )
+  
+  
+  # Crear el plot UMAP
+  umap_plot_genes <- ggplot(umap_plot_data_genes, aes(x = UMAP1, y = UMAP2, 
+                                                      color = condition_label)) +
+    geom_point(size = 4, alpha = 0.9)  +
+    geom_text_repel(aes(label = sample_label), size = 3, max.overlaps = 15) +
+    scale_color_manual(name = pca_umap_text[[lang]]$legend, values = my_colors) +
+    labs(
+      title = pca_umap_text[[lang]]$umap_title,
+      x = pca_umap_text[[lang]]$umap_x,
+      y = pca_umap_text[[lang]]$umap_y
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+      legend.title = element_text(face = "bold", size = 12),
+      legend.text = element_text(size = 10),
+      axis.title = element_text(size = 12),
+      axis.text = element_text(size = 10),
+      panel.background = element_rect(fill = "white", color = NA),
+      plot.background = element_rect(fill = "white", color = NA)
+    ) 
+  
+  # Mostrar el gráfico
+  print(umap_plot_genes)
+  
+  # Guardar los archivos
+  filename_base <- paste0("TESIS_umap_top_", n_top_genes, "_var_genes_", n_neighbors, "_neighbors_",lang)
+  ggsave(paste0(filename_base, ".png"), umap_plot_genes, width = 8, height = 6, dpi = 300)
+  ggsave(paste0(filename_base, ".pdf"), umap_plot_genes, width = 8, height = 6)
+  
+  # Devolver resultados para uso posterior si es necesario
+  return(list(
+    plot = umap_plot_genes,
+    data = umap_plot_data_genes,
+    umap_coords = umap_result_genes,
+    variance_explained = variance_percentage
+  ))
+}
+```
+
+### UMAP con 1500 genes más variables
+
+Ejecutamos UMAP usando los 2000 genes más variables para capturar un amplio espectro de patrones de expresión. Esta configuración equilibra la inclusión de suficiente información biológica mientras mantiene un enfoque en los genes más informativos.
+```{r}
+# Definir colores
+my_colors <- c(
+  "CTRL" = "#2E86AB",
+  "KO U5A" = "#e25819",
+  "KO U5B" = "#5a7172",
+  "KO U5D" = "#02d539",
+  "KO U5E" = "#6f18d7",
+  "KO U5F" = "#eb4b93"
+)
+
+# Extraer la matriz rlog y la información de muestras
+rlog_matrix <- assay(rlg)
+sample_data <- colData(rlg) # Contiene la columna 'condition'
+
+umap_result_es <- run_umap_analysis(
+  rlog_matrix, 
+  colData(rlg),
+  n_top_genes = 1500, 
+  n_neighbors = 6,
+  min_dist = 0.1,
+  random_seed = 123, 
+  my_colors = my_colors,
+  lang = "es"
+)
+
+umap_result_en <- run_umap_analysis(
+  rlog_matrix, 
+  colData(rlg),
+  n_top_genes = 1500, 
+  n_neighbors = 6,
+  min_dist = 0.1,
+  random_seed = 123, 
+  my_colors = my_colors,
+  lang = "en"
+)
+
+umap_result_es_8_1000 <- run_umap_analysis(
+  rlog_matrix, 
+  colData(rlg),
+  n_top_genes = 1000, 
+  n_neighbors = 8,
+  min_dist = 0.1,
+  random_seed = 123, 
+  my_colors = my_colors,
+  lang = "es"
+)
+
+umap_result_en_8_1000 <- run_umap_analysis(
+  rlog_matrix, 
+  colData(rlg),
+  n_top_genes = 1000, 
+  n_neighbors = 8,
+  min_dist = 0.1,
+  random_seed = 123, 
+  my_colors = my_colors,
+  lang = "en"
+)
+
+
+```
+
+
+# ahora la parte del heatmap
+
+```{r}
+# =========================
+#  HEATMAP EXPRESIÓN (pheatmap) — Mismo estilo que splicing
+# =========================
+
+generar_heatmap_expr <- function(
+  mat_expr,                   # matriz genes x muestras (p.ej. assay(rlg))
+  nombre = NULL,              # prefijo archivos
+  normalizacion = "zscore",   # "none", "zscore", "center"
+  distancia = "euclidean",    # "correlation", "euclidean", etc.
+  metodo_clustering = "ward.D2",
+  top_varianza = NULL,        # top N genes más variables
+  cluster_filas = 1,          # cutree_rows
+  cluster_columnas = 1,       # cutree_cols
+  saturacion = NULL,          # p.ej. 0.6 -> [-0.6, 0.6]
+  cond_levels = c("CTRL","A","B","D","E","F"),
+  lang = c("es","en")
+) {
+  lang <- match.arg(lang)
+  
+  # --- Títulos según idioma ---
+  titulo <- if (lang == "es") {
+    "Clustering Jerárquico de Genes Diferencialmente Expresados"
+  } else {
+    "Hierarchical Clustering of Differentially Expressed Genes"
+  }
+
+  # --- nombres salida ---
+  nombre <- if (is.null(nombre)) "" else paste0(nombre, "_")
+  nombre_base <- paste0(
+    nombre, "heatmap_expr",
+    "_norm-", normalizacion,
+    "_dist-", distancia,
+    "_met-",  metodo_clustering
+  )
+  nombre_pdf <- paste0(nombre_base, "_",lang,".pdf")
+  nombre_png <- paste0(nombre_base, "_",lang,".png")
+
+  # --- chequeos y forzado a matriz numérica ---
+  stopifnot(is.matrix(mat_expr) || is.data.frame(mat_expr))
+  valores <- as.matrix(mat_expr)
+  storage.mode(valores) <- "double"
+
+  # --- parseo de columnas -> condición y réplica (asume nombres tipo CTRL1, A2, etc.) ---
+  cn <- colnames(valores)
+  cond_raw <- toupper(sub("([A-Za-z]+)[0-9]+$", "\\1", cn))
+  rep_raw  <- suppressWarnings(as.integer(sub("^[A-Za-z]+", "", cn)))
+  rep_raw[is.na(rep_raw)] <- max(c(rep_raw, 0), na.rm = TRUE) + 1
+
+  # filtrar a Set 1 si hay otras columnas
+  keep_cols <- cond_raw %in% cond_levels
+  if (any(!keep_cols)) {
+    valores  <- valores[, keep_cols, drop = FALSE]
+    cn       <- cn[keep_cols]
+    cond_raw <- cond_raw[keep_cols]
+    rep_raw  <- rep_raw[keep_cols]
+  }
+
+  # ordenar por condición y réplica
+  o <- order(factor(cond_raw, levels = cond_levels), rep_raw, na.last = TRUE)
+  valores  <- valores[, o, drop = FALSE]
+  cond     <- cond_raw[o]
+  cn       <- cn[o]
+
+  # --- anotación columnas  ---
+  etiqueta_cond <- if (lang == "es") "Condición" else "Condition"
+  anotacion_columnas <- data.frame(Condicion = cond, check.names = FALSE)
+  names(anotacion_columnas) <- etiqueta_cond
+  rownames(anotacion_columnas) <- colnames(valores)
+
+  pal_var <- c(
+    "CTRL" = "#2E86AB",
+    "A"    = "#e25819",
+    "B"    = "#5a7172",
+    "D"    = "#02d539",
+    "E"    = "#6f18d7",
+    "F"    = "#eb4b93"
+  )
+  cond_presentes <- intersect(unique(cond), names(pal_var))
+  colores_condiciones <- pal_var[cond_presentes]
+  names(colores_condiciones) <- cond_presentes
+  colores_anotacion_col <- list()
+  colores_anotacion_col[[etiqueta_cond]] <- colores_condiciones
+
+  # --- top varianza (opcional) ---
+  if (!is.null(top_varianza)) {
+    v <- rowVars(valores, na.rm = TRUE)
+    top_idx <- head(order(v, decreasing = TRUE), top_varianza)
+    valores <- valores[top_idx, , drop = FALSE]
+  }
+
+  # --- normalización  ---
+  colores <- rev(brewer.pal(11, "RdBu"))
+  if (normalizacion == "zscore") {
+    filas_validas <- apply(valores, 1, function(x) !all(is.na(x)) && var(x, na.rm = TRUE) > 0)
+    if (!any(filas_validas)) stop("No hay filas válidas para z-score.")
+    valores <- valores[filas_validas, , drop = FALSE]
+    datos_hm <- t(scale(t(valores)))
+    rownames(datos_hm) <- rownames(valores); colnames(datos_hm) <- colnames(valores)
+  } else if (normalizacion == "center") {
+    filas_validas <- apply(valores, 1, function(x) !all(is.na(x)))
+    if (!any(filas_validas)) stop("No hay filas válidas para centrado.")
+    valores <- valores[filas_validas, , drop = FALSE]
+    datos_hm <- t(apply(valores, 1, function(x) x - mean(x, na.rm = TRUE)))
+    rownames(datos_hm) <- rownames(valores); colnames(datos_hm) <- colnames(valores)
+  } else {
+    datos_hm <- as.matrix(valores)
+    colores <- c("white", "red")
+  }
+
+  # --- resumen y limpieza de NAs completos ---
+  cat("Resumen de valores del heatmap:\n"); print(summary(as.vector(datos_hm)))
+  cat("SD:", sd(datos_hm, na.rm = TRUE), "\n")
+  filas_ok <- !apply(is.na(datos_hm), 1, all)
+  cols_ok  <- !apply(is.na(datos_hm), 2, all)
+  if (!any(filas_ok) || !any(cols_ok)) stop("Datos insuficientes tras normalización.")
+  datos_hm <- datos_hm[filas_ok, cols_ok, drop = FALSE]
+  if (sum(cols_ok) < nrow(anotacion_columnas)) {
+    anotacion_columnas <- anotacion_columnas[cols_ok, , drop = FALSE]
+  }
+
+  # --- paleta y saturación ---
+  paleta <- colorRampPalette(colores)(100)
+  my_breaks <- NA
+  if (!is.null(saturacion) && is.numeric(saturacion)) {
+    cat("Saturación: [-", saturacion, ", ", saturacion, "]\n", sep = "")
+    my_breaks <- seq(-saturacion, saturacion, length.out = 101)
+  }
+
+  # --- labels “bonitos”: aquí dejamos los colnames tal cual ---
+  labels_col <- colnames(datos_hm)
+
+  # --- pheatmap ---
+  hm <- pheatmap(
+    datos_hm,
+    main = titulo,
+    clustering_distance_rows = distancia,
+    clustering_distance_cols = distancia,
+    clustering_method = metodo_clustering,
+    scale = "none",
+    annotation_row = NULL,
+    annotation_col = anotacion_columnas,
+    annotation_colors = colores_anotacion_col,
+    color  = paleta,
+    breaks = my_breaks,
+    show_rownames = FALSE,
+    show_colnames = TRUE,
+    labels_col = labels_col,
+    fontsize = 16,
+    fontsize_col = 14,
+    fontsize_row = 10,
+    angle_col = 45,
+    cutree_rows = cluster_filas,
+    cutree_cols = cluster_columnas,
+    treeheight_row = 60,   # ← NUEVO
+    treeheight_col = 60,
+    border_color = NA,
+    cellwidth = NA,
+    cellheight = NA,
+    silent = TRUE
+  )
+
+  # --- guardar ---
+  pdf(nombre_pdf, width = 14, height = 12, pointsize = 12)
+  grid.newpage(); grid.draw(hm$gtable); dev.off()
+
+  png(nombre_png, width = 3500, height = 3000, res = 300, pointsize = 14)
+  grid.newpage(); grid.draw(hm$gtable); dev.off()
+
+  # mostrar en notebook/doc
+  grid.newpage(); grid.draw(hm$gtable)
+
+  cat("Heatmap generado ✅\n")
+  cat("Dimensiones finales:", nrow(datos_hm), "x", ncol(datos_hm), "\n")
+  cat("Archivos:", nombre_pdf, "y", nombre_png, "\n")
+
+  invisible(list(
+    heatmap_result = hm,
+    datos_transformados = datos_hm,
+    anotacion_columnas = anotacion_columnas
+  ))
+}
+
+```
+
+```{r}
+# el mismo comienzo que pca
+# en realidad tengo que tomar los 1500 mas variable,s no los 15K que salen
+mat_expr <- assay(rlg)
+
+res_expr <- generar_heatmap_expr(
+  mat_expr,
+  nombre = "DEG",
+  normalizacion = "zscore",
+  distancia = "euclidean",
+  metodo_clustering = "ward.D2",
+  top_varianza = 1500,   # o NULL si quiero todos
+  cluster_filas = 5,      
+  cluster_columnas = 5,   
+  saturacion = NULL,  
+  lang = "es"
+)
+
+res_expr_en <- generar_heatmap_expr(
+  mat_expr,
+  nombre = "DEG",
+  normalizacion = "zscore",
+  distancia = "euclidean",
+  metodo_clustering = "ward.D2",
+  top_varianza = 1500,   # o NULL si quiero todos
+  cluster_filas = 5,      
+  cluster_columnas = 5,   
+  saturacion = NULL,  
+  lang = "en"
+)
+
+
+```
+
+

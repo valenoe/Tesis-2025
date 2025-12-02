@@ -1,0 +1,364 @@
+---
+title: "dot_plot"
+author: "Valery Chaparro"
+date: "2025-09-20"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Librerias
+```{r}
+library(ggplot2)
+library(dplyr)
+library(readr)
+library(stringr)
+library(forcats)
+library(tidyr)
+```
+
+## Parametros
+```{r}
+# --- Parámetros globales ---
+umbral_dpsi <- 0.2
+FDR_value   <- 0.05
+panel_order_letters <- c("A","B","D","E","F")
+events <- c("SE","MXE","RI","A5SS","A3SS")
+base_dir <- "../"  
+
+# Etiquetas de la leyenda (en español, explícitas)
+legend_labels <- list(
+  es = c("DOWN" = "Menor inclusión (KO < WT)",
+         "UP"   = "Mayor inclusión (KO > WT)"),
+  en = c("DOWN" = "Lower inclusion (KO < WT)",
+         "UP"   = "Higher inclusion (KO > WT)")
+)
+
+# Mapear letras -> tiras "RNU5X"
+strip_map <- c(A = "KO U5A", B = "KO U5B", D = "KO U5D", E = "KO U5E", F = "KO U5F")
+
+# Nombres amigables para tipos de evento (con salto de línea para que quepan)
+evento_labels_es <- list(
+  es = c(
+    "SE"   = "Omisión de exón\n(SE)",
+    "MXE"  = "Exones mutuamente\nexcluyentes (MXE)",
+    "A5SS" = "Sitio 5' alternativo\n(A5SS)",
+    "A3SS" = "Sitio 3' alternativo\n(A3SS)",
+    "RI"   = "Retención de intrón\n(RI)"
+  ),
+  en = c(
+    "SE"   = "Exon skipping\n(SE)",
+    "MXE"  = "Mutually exclusive\nexons (MXE)",
+    "A5SS" = "Alternative 5' splice site\n(A5SS)",
+    "A3SS" = "Alternative 3' splice site\n(A3SS)",
+    "RI"   = "Intron retention\n(RI)"
+  )
+)
+
+titles <- list(
+  es = list(title = "Dispersión de valores PSI por variante RNU5",
+            x = "PSI WT", y = "PSI KO",
+            counts = function(down, up) sprintf("KO < WT: %d  KO > WT: %d", down, up)),
+  en = list(title = "PSI value scatter by RNU5 variant",
+            x = "PSI WT", y = "PSI KO",
+            counts = function(down, up) sprintf("KO < WT: %d  KO > WT: %d", down, up))
+)
+
+titles_barras <- list(
+  es = list(title = "Eventos regulados por tipo de cada variante RNU5",
+            x = NULL, y = "Cantidad de Eventos"),
+  en = list(title = "Regulated events by type for each RNU5 variant",
+            x = NULL, y = "Number of events")
+)
+
+titles_barras_evento <- list(
+  es = list(title = function(evento) paste0("Eventos regulados - ", evento),
+            x = NULL, y = "Cantidad de eventos"),
+  en = list(title = function(evento) paste0("Regulated events - ", evento),
+            x = NULL, y = "Number of events")
+)
+
+## INFO  alto y largo
+# en veritcal es 180 * 195
+# en horizontal es 200 * 160
+
+```
+
+## Función calcular promedio PSI por grupo
+```{r}
+get_mean_psi <- function(x) {
+  vals <- as.numeric(unlist(strsplit(x, ",")))
+  mean(vals, na.rm = TRUE)
+}
+
+event_pretty <- function(evento_code, lang = c("es","en")) {
+  lang <- match.arg(lang)
+  # usa el diccionario que tengas disponible
+  lab <- evento_labels[[lang]][[evento_code]]
+  if (is.null(lab)) return(evento_code)
+  gsub("\n", " ", lab)  # quita el salto de línea para el título
+}
+```
+
+## Cargar y unir datos rMATS
+```{r}
+read_one_letter <- function(letter) {
+  dfs <- lapply(events, function(ev) {
+    path <- file.path(base_dir, paste0("novelSSfalse_stringtie_", letter, "_analysis8_", ev, ".MATS.JCEC.txt"))
+    if (!file.exists(path)) return(NULL)
+    df <- suppressMessages(read_tsv(path, show_col_types = FALSE))
+    if (!all(c("IncLevel1","IncLevel2","FDR") %in% names(df))) return(NULL)
+    df %>%
+      mutate(
+        PSI_KO = sapply(IncLevel1, get_mean_psi),
+        PSI_WT = sapply(IncLevel2, get_mean_psi),
+        dPSI   = PSI_KO - PSI_WT,
+        tipo_evento = ev,
+        letra = letter
+      )
+  })
+  bind_rows(dfs)
+}
+
+df_all <- bind_rows(lapply(panel_order_letters, read_one_letter)) %>%
+  filter(!is.na(PSI_WT), !is.na(PSI_KO), !is.na(FDR))
+
+# Clasificación para resaltar
+df_all <- df_all %>%
+  mutate(
+    regulacion = case_when(
+      dPSI >  umbral_dpsi & FDR < FDR_value ~ "UP",
+      dPSI < -umbral_dpsi & FDR < FDR_value ~ "DOWN",
+      TRUE ~ "NS"
+    ),
+    letra = factor(letra, levels = panel_order_letters)
+  )
+
+# Dataset de puntos significativos
+df_sig <- df_all %>% filter(regulacion %in% c("UP","DOWN"))
+
+```
+
+## Figura 1: Scatter PSI WT vs KO
+```{r}
+make_scatter <- function(lang = c("es","en")) {
+  lang <- match.arg(lang)
+# 1. Calcular los recuentos por cada categoría de dPSI y por comparación
+counts_data <- df_all %>%
+  group_by(letra, regulacion) %>%
+  summarise(count = n(), .groups = 'drop') %>%
+  # Esto pivota los datos para tener 'Up', 'Down', 'NS' como columnas
+  pivot_wider(names_from = regulacion, values_from = count, values_fill = 0) %>%
+  mutate(
+    Total = UP + DOWN + NS,
+    text_labels = titles[[lang]]$counts(DOWN, UP),
+    x_pos = 0.5,             # Centrado en el eje X
+    y_pos = -0.10 
+  )
+
+
+
+  grafico <- ggplot() +
+  # fondo gris (todos los puntos)
+  geom_point(
+    data = df_all, 
+    aes(x = PSI_WT, y = PSI_KO),
+    alpha = 0.25, color = "gray40", size = 0.3, stroke = 0
+  ) +
+  # resaltados significativos con tus colores
+  geom_point(
+    data = df_sig,
+    aes(x = PSI_WT, y = PSI_KO, color = regulacion),
+    alpha = 0.7, size = 1, stroke = 0
+  ) +
+  geom_label(
+    data = counts_data,
+    inherit.aes = FALSE,
+    aes(x = x_pos, y = y_pos, label = text_labels),
+    size = 2.8,
+    hjust = 0.5, vjust = 0,
+    label.size = 0,          # sin borde
+    label.r = unit(0.08, "lines"),
+    label.padding = unit(0.2, "lines"),
+    fill = "white", alpha = 1
+  ) +
+  facet_wrap(~ letra, ncol = 3, labeller = labeller(letra = strip_map)) +
+  scale_color_manual(
+    values = c("DOWN" = "#0077bb", "UP" = "#cc3311"),
+    breaks = c("DOWN","UP"),
+    #labels = c("DOWN","UP"),
+    labels = legend_labels[[lang]],
+    name = NULL
+  ) +
+  coord_fixed(xlim = c(0,1), ylim = c(-0.05,1)) +
+  labs(
+      title = titles[[lang]]$title,
+      x = titles[[lang]]$x,
+      y = titles[[lang]]$y
+    ) +
+  guides(
+    color = guide_legend(
+      override.aes = list(
+        size = 3,   # ↑ tamaño de las pelotas en la leyenda
+        alpha = 0.9,  # opcional: un poco más sólidas
+        stroke = 0    # sin borde
+        # shape = 16  # opcional: forzar círculo sólido si hiciera falta
+      )
+    )
+  )+
+  theme_minimal(base_size = 9) +
+  theme(
+    legend.position = "bottom",
+    legend.box.spacing = unit(0.12, "cm"),
+    legend.spacing.y   = unit(0.05, "cm"),
+    legend.margin      = margin(t = 1, r = 2, b = 1, l = 2),
+    plot.title = element_text(size = 12, face = "bold", hjust = 0.5),
+    #plot.subtitle = element_text(size = 9, hjust = 0.5),
+    strip.text = element_text(size = 9, face = "bold"),
+    axis.title = element_text(size = 9),
+    axis.text  = element_text(size = 8),
+    panel.grid.minor = element_blank(),
+    plot.margin = unit(c(5.5, 5.5, 3, 5.5), "pt") 
+  )
+
+
+ggsave(paste0("scatter_PSI_RNU5_",lang,"_v2.pdf"), grafico, width = 200, height = 160, units = "mm", useDingbats = FALSE)
+ggsave(paste0("scatter_PSI_RNU5_",lang,"_v2.png"), grafico, width = 10, height = 8, dpi = 300)
+# ggsave("scatter_PSI_RNU5_EN.pdf", grafico, width = 180, height = 195, units = "mm", useDingbats = FALSE)
+# ggsave("scatter_PSI_RNU5_EN.png", grafico, width = 7, height = 7, dpi = 300)
+
+}
+
+p_es <- make_scatter("es")
+p_en <- make_scatter("en")
+
+# Guardar (tamaños similares al volcano)
+# ggsave("FIG_scatter_PSI_5_compact.pdf", scatter_facets, width = 180, height = 195, units = "mm", useDingbats = FALSE)
+# ggsave("FIG_scatter_PSI_5_compact.png", scatter_facets, width = 180, height = 195, units = "mm", dpi = 600, bg = "white")
+
+```
+
+## Figura 2: Barras apiladas por tipo de evento
+
+```{r}
+
+make_barras <- function(lang = c("es","en")) {
+  lang <- match.arg(lang)
+# Contar eventos significativos por tipo y regulación, por letra
+conteo_eventos <- df_all %>%
+  filter(regulacion %in% c("UP","DOWN")) %>%
+  mutate(
+    tipo_evento = factor(tipo_evento, levels = c("SE","MXE","A5SS","A3SS","RI")),
+    regulacion  = factor(regulacion, levels = c("DOWN","UP"))
+  ) %>%
+  count(letra, tipo_evento, regulacion, name = "n")
+
+# Para asegurar presencia de cero en combos ausentes (evita facet vacíos)
+conteo_eventos <- conteo_eventos %>%
+  complete(letra, tipo_evento, regulacion, fill = list(n = 0))
+
+bars_facets <- ggplot(conteo_eventos, aes(x = tipo_evento, y = n, fill = regulacion)) +
+  geom_bar(stat = "identity", position = "stack") +
+  scale_fill_manual(
+    values = c("DOWN" = "#0077bb", "UP" = "#cc3311"), 
+    breaks = c("DOWN","UP"),
+    labels = legend_labels[[lang]],
+    name = NULL) +
+   scale_x_discrete(labels = evento_labels_es[[lang]]) + # etiquetas en español
+  coord_flip() +
+  facet_wrap(~ letra, ncol = 3, labeller = labeller(letra = strip_map)) +
+  labs(
+    title = titles_barras[[lang]]$title,
+      x = titles_barras[[lang]]$x,
+      y = titles_barras[[lang]]$y
+  ) +
+  theme_minimal(base_size = 9) +
+  theme(
+    legend.position = "bottom",
+    legend.box.spacing = unit(0.12, "cm"),
+    legend.spacing.y   = unit(0.05, "cm"),
+    legend.margin      = margin(t = 1, r = 2, b = 1, l = 2),
+    plot.title = element_text(size = 12, face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(size = 9, hjust = 0.5),
+    strip.text = element_text(size = 9, face = "bold"),
+    axis.text = element_text(color = "black", size = 8),
+    axis.title = element_text(color = "black", size = 9, face = "bold")
+  )
+
+ggsave(paste0("FIG_barras_eventos_5_compact_",lang,"_v2.pdf"), bars_facets, width = 200, height = 160, units = "mm", useDingbats = FALSE)
+ggsave(paste0("FIG_barras_eventos_5_compact_",lang,"_v2.png"), bars_facets, width = 200, height = 160, units = "mm", dpi = 600, bg = "white")
+}
+b_es <- make_barras("es")
+b_en <- make_barras("en")
+
+```
+
+# figura 3, apiladas por muestra
+
+```{r}
+# Figura: Barras apiladas por variante (KO U5X) facetadas por TIPO DE EVENTO
+make_barras_por_evento <- function(lang = c("es","en")) {
+  lang <- match.arg(lang)
+
+  # contar UP/DOWN por letra y tipo_evento
+  conteo_eventos <- df_all %>%
+    dplyr::filter(regulacion %in% c("UP","DOWN")) %>%
+    dplyr::mutate(
+      letra      = factor(letra, levels = panel_order_letters),
+      tipo_evento = factor(tipo_evento, levels = c("SE","MXE","A5SS","A3SS","RI")),
+      regulacion = factor(regulacion, levels = c("DOWN","UP"))
+    ) %>%
+    dplyr::count(letra, tipo_evento, regulacion, name = "n") %>%
+    tidyr::complete(letra, tipo_evento, regulacion, fill = list(n = 0))  # asegurar ceros
+
+  p <- ggplot(conteo_eventos, aes(x = letra, y = n, fill = regulacion)) +
+    geom_bar(stat = "identity", position = "stack") +
+    # A-> "KO U5A", etc.
+    scale_x_discrete(labels = function(x) strip_map[x]) +
+    scale_fill_manual(
+      values = c("DOWN" = "#0077bb", "UP" = "#cc3311"),
+      breaks = c("UP","DOWN"),
+      labels = legend_labels[[lang]],
+      name   = NULL
+    ) +
+    coord_flip() +
+    facet_wrap(~ tipo_evento, ncol = 2, labeller = labeller(tipo_evento = evento_labels_es[[lang]])) +
+    labs(
+      title    = titles_barras[[lang]]$title,        # "Eventos regulados por tipo de cada variante RNU5" / EN
+      x        = titles_barras[[lang]]$x,
+      y        = titles_barras[[lang]]$y
+    ) +
+    theme_minimal(base_size = 9) +
+    theme(
+      legend.position   = "bottom",
+      legend.box.spacing = unit(0.12, "cm"),
+      legend.spacing.y   = unit(0.05, "cm"),
+      legend.margin      = margin(t = 1, r = 2, b = 1, l = 2),
+      plot.title         = element_text(size = 12, face = "bold", hjust = 0.5),
+      strip.text         = element_text(size = 9, face = "bold"),
+      axis.text          = element_text(color = "black", size = 8),
+      axis.title         = element_text(color = "black", size = 9, face = "bold")
+    ) +
+    guides(fill = guide_legend(nrow = 1, byrow = TRUE))
+
+  # guardar
+  ggsave(paste0("FIG_barras_por_evento_", lang, ".pdf"),
+         p, width = 180, height = 195, units = "mm", useDingbats = FALSE)
+  ggsave(paste0("FIG_barras_por_evento_", lang, ".png"),
+         p, width = 180, height = 195, units = "mm", dpi = 600, bg = "white")
+
+  return(p)
+}
+
+# Ejecutar ambas versiones
+be_es <- make_barras_por_evento("es")
+be_en <- make_barras_por_evento("en")
+
+```
+
+
+
+
+

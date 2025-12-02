@@ -1,0 +1,238 @@
+---
+title: "volcano"
+author: "Valery Chaparro"
+date: "2025-09-20"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Nuevos graficos para la tesis de volcano
+
+## Librerias
+```{r}
+library(ggplot2)
+library(dplyr)
+library(readr)
+library(stringr)
+library(patchwork)   # para anotaciones/guardado cómodo (no hace falta para la grilla)
+library(forcats)
+library(tidyr)
+
+```
+
+
+## Parámetros y archivos
+```{r}
+# Umbrales (puedes ajustarlos si cambian tus criterios)
+lfc_threshold <- 1
+alpha <- 0.05
+show_thresholds <- TRUE   # pon TRUE si quieres líneas de corte finas
+
+# Rutas a tus CSV con resultados DESeq2
+files <- list(
+  "KO_U5A_vs_CTRL" = "../deseq2_resultsA.csv",
+  "KO_U5B_vs_CTRL" = "../deseq2_resultsB.csv",
+  "KO_U5D_vs_CTRL" = "../deseq2_resultsD.csv",
+  "KO_U5E_vs_CTRL" = "../deseq2_resultsE.csv",
+  "KO_U5F_vs_CTRL" = "../deseq2_resultsF.csv"
+)
+
+# Orden deseado en la figura (puedes cambiarlo)
+panel_order <- c("KO_U5A_vs_CTRL","KO_U5B_vs_CTRL","KO_U5D_vs_CTRL","KO_U5E_vs_CTRL","KO_U5F_vs_CTRL")
+
+## Diccionarios ES/EN para Volcano
+volcano_legend <- list(
+  es = c("Down" = "Subexpresados", "Up" = "Sobreexpresados", "NS" = "No significativo"),
+  en = c("Down" = "Downregulated",  "Up" = "Upregulated",    "NS" = "Not significant")
+)
+
+volcano_titles <- list(
+  es = list(
+    title = "Expresión diferencial por variante",
+    counts = function(down, up) sprintf("Subexpresados: %d   Sobreexpresados: %d", down, up)
+  ),
+  en = list(
+    title = "Differential expression by variant",
+    counts = function(down, up) sprintf("Downregulated: %d   Upregulated: %d", down, up)
+  )
+)
+
+
+```
+
+## Cargar y unir datos
+```{r}
+pretty_name <- function(x) {
+  x %>% str_replace_all("_vs_", " vs ") %>% str_replace_all("_", " ")
+}
+
+read_one <- function(path, label) {
+  # Espera columnas: log2FoldChange, padj (y opcionalmente 'significant')
+  df <- read_csv(path, show_col_types = FALSE) %>%
+    transmute(
+      log2FC = as.numeric(log2FoldChange),
+      padj   = as.numeric(padj),
+      significant = as.character(significant)
+    ) %>%
+    filter(!is.na(log2FC), !is.na(padj), !is.na(significant))
+  
+  # Evitar -Inf si padj = 0 (numéricamente raro pero puede pasar)
+  eps <- 1e-300
+  df <- df %>% mutate(
+    neglog10_padj = -log10(padj + eps),
+    comparison = label
+  )
+  df
+}
+
+# Unir todo
+all_df <- bind_rows(lapply(names(files), function(nm) read_one(files[[nm]], nm)))
+
+# Estado (colores) según umbral; mantenemos todo minimalista (sin etiquetas por gen)
+all_df <- all_df %>%
+  mutate(
+    comparison = factor(comparison, levels = panel_order),
+    strip_lab = pretty_name(as.character(comparison)),
+    significant = factor(significant, levels = c("Up","Down","NS")) # Asegurar orden de colores
+    
+  )
+
+x_lim = 14
+y_lim = 225
+```
+## Volcano
+```{r}
+
+make_volcano <- function(lang = c("es","en"),
+                         show_thresholds = TRUE, lfc_threshold = 1, alpha = 0.05,
+                         x_lim = 14, y_lim = 225) {
+  lang <- match.arg(lang)
+# 1. Calcular los recuentos por cada categoría de significancia y por comparación
+counts_data <- all_df %>%
+  group_by(strip_lab, significant) %>%
+  summarise(count = n(), .groups = 'drop') %>%
+  # Esto pivota los datos para tener 'Up', 'Down', 'NS' como columnas
+  pivot_wider(names_from = significant, values_from = count, values_fill = 0) %>%
+  # Calcular el total y asegurarse de que todas las columnas existan, incluso si no hay genes en una categoría
+  mutate(
+    Total = Up + Down + NS
+  ) %>%
+  # Crear el texto que se mostrará bajo cada panel
+  mutate(
+      text_labels = volcano_titles[[.env$lang]]$counts(coalesce(Down,0), coalesce(Up,0)),  )
+
+# 2. Preparar el data.frame para geom_text
+# Vamos a colocar el texto debajo de cada panel, en el centro del eje X
+# La posición Y deberá estar un poco por debajo del límite inferior del gráfico
+counts_df <- counts_data %>%
+  mutate(
+    x_pos = 0,             # Centrado en el eje X
+    y_pos = -y_lim * 0.15 # Ajusta este valor si necesitas mover el texto más abajo
+
+  )
+
+base <- ggplot(all_df, aes(x = log2FC, y = neglog10_padj, color = significant)) +
+  geom_point(
+    alpha = 0.7, 
+    size = 1, 
+    stroke = 0
+  ) +   # puntos pequeños, sin bordes
+  # geom_text(
+  #   data = counts_df,
+  #   aes(x = x_pos, y = y_pos, label = text_labels),
+  #   inherit.aes = FALSE, # Importante para que no herede colores del aes principal
+  #   size = 2.8,          # Tamaño del texto (ajusta si lo quieres más grande/pequeño)
+  #   hjust = 0.5,         # Centrado horizontalmente
+  #   vjust = 0            # Alineado a la parte superior de la posición Y
+  # ) +
+  { if (show_thresholds)
+      geom_hline(yintercept = -log10(alpha),
+                 linetype = "dashed", linewidth = 0.25, alpha = 0.55)
+    else NULL } +
+  { if (show_thresholds)
+      geom_vline(xintercept = c(-lfc_threshold, lfc_threshold),
+                 linetype = "dashed", linewidth = 0.25, alpha = 0.55)
+    else NULL } +
+  geom_label(
+    data = counts_df,
+    inherit.aes = FALSE,
+    aes(x = x_pos, y = y_pos, label = text_labels),
+    size = 2.8,
+    hjust = 0.5, vjust = 0,
+    label.size = 0,          # sin borde
+    label.r = unit(0.08, "lines"),
+    label.padding = unit(0.2, "lines"),
+    fill = "white", alpha = 1
+  ) +
+  facet_wrap(~ strip_lab, ncol = 2) +
+  scale_color_manual(
+    values = c("Up" = "#cc3311", "Down" = "#0077bb", "NS" = "grey70"),
+    breaks = c("Down","Up","NS"), # Especificar el orden de los breaks
+    labels = volcano_legend[[lang]], # Tus etiquetas personalizadas
+    name = NULL # Nombre de la leyenda vacío si no quieres título de leyenda
+  ) +
+  coord_cartesian(xlim = c(-x_lim, x_lim), ylim = c(-y_lim * 0.2, y_lim)) +
+  labs(
+    title = volcano_titles[[lang]]$title, 
+    x = expression(log[2]~Fold~Change), 
+    y = expression(-log[10](padj))
+    ) +
+   guides(
+    color = guide_legend(
+      override.aes = list(
+        size = 3,   # ↑ tamaño de las pelotas en la leyenda
+        alpha = 0.9,  # opcional: un poco más sólidas
+        stroke = 0    # sin borde
+        # shape = 16  # opcional: forzar círculo sólido si hiciera falta
+      )
+    )
+  )+
+  theme_minimal(base_size = 9) +
+  theme(
+    legend.position = "bottom",           # una sola leyenda para todos
+    legend.title = element_text(size = 8),
+    legend.text  = element_text(size = 8),
+    legend.box.spacing = unit(0.12, "cm"),
+    legend.spacing.y   = unit(0.05, "cm"),
+    legend.margin      = margin(t = 2, r = 2, b = 2, l = 2),
+    plot.title = element_text(size = 12, face = "bold", hjust = 0.5), # Título centrado
+    strip.text   = element_text(size = 9, face = "bold"),  # título del panel = variante
+    axis.title   = element_text(size = 9),
+    axis.text    = element_text(size = 8),
+    panel.grid.minor = element_blank(),
+    plot.margin = unit(c(5.5, 5.5, 3, 5.5), "pt"),
+    panel.spacing = unit(6, "mm")
+  )
+
+
+
+base
+}
+
+```
+
+## Guardar figura final
+```{r}
+p_es <- make_volcano("es", show_thresholds = show_thresholds,
+                     lfc_threshold = lfc_threshold, alpha = alpha,
+                     x_lim = x_lim, y_lim = y_lim)
+p_en <- make_volcano("en", show_thresholds = show_thresholds,
+                     lfc_threshold = lfc_threshold, alpha = alpha,
+                     x_lim = x_lim, y_lim = y_lim)
+
+ggsave("FIG_volcanos_5_compact_es.pdf", plot = p_es, width = 180, height = 195, units = "mm", useDingbats = FALSE)
+ggsave("FIG_volcanos_5_compact_es.png", plot = p_es, width = 180, height = 195, units = "mm", dpi = 600, bg = "white")
+
+ggsave("FIG_volcanos_5_compact_en.pdf", plot = p_en, width = 180, height = 195, units = "mm", useDingbats = FALSE)
+ggsave("FIG_volcanos_5_compact_en.png", plot = p_en, width = 180, height = 195, units = "mm", dpi = 600, bg = "white")
+
+# botado width = 250, height = 140 3
+# parado width = 180, height = 195 2
+```
+
+
+
+

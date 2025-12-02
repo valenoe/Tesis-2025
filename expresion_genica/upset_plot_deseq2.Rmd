@@ -1,0 +1,320 @@
+---
+title: "upset_plot_deseq"
+author: "vale"
+date: "2025-04-03"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+## Introducción
+
+Este documento presenta un análisis de genes diferencialmente expresados entre múltiples comparaciones utilizando la visualización UpSet plot. Esta técnica nos permite identificar los genes compartidos y únicos entre las distintas condiciones experimentales.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+## Carga de librerías
+
+Comenzamos cargando la librería UpSetR necesaria para crear los diagramas de intersección.
+
+```{r}
+library(UpSetR)
+library(grid)
+library(gridExtra)
+
+
+```
+
+# configuraición idioma
+```{r}
+## Diccionarios ES/EN
+upset_text <- list(
+  es = list(
+    title_up   = "Intersecciones de genes sobreexpresados",
+    title_down = "Intersecciones de genes subexpresados",
+    x_label    = "Número de genes por comparación",
+    y_label    = "Tamaño de la intersección",
+    diag_hdr   = "=== Diagnóstico de %s ===",
+    diag_cnt   = "Conteo de valores en 'significant':"
+  ),
+  en = list(
+    title_up   = "Intersections of upregulated genes",
+    title_down = "Intersections of downregulated genes",
+    x_label    = "Number of genes per comparison",
+    y_label    = "Intersection size",
+    diag_hdr   = "=== Diagnostics for %s ===",
+    diag_cnt   = "Count of values in 'significant':"
+  )
+)
+
+```
+
+
+
+## Funciones de análsis
+
+### Diagnóstico de archivos
+
+La siguiente función examina los archivos de resultados de DESeq2 para verificar la estructura y la distribución de genes up y down-regulated en cada comparación.
+
+```{r}
+# Función de diagnóstico detallado
+diagnosticar_archivos <- function(archivos, lang = c("es","en")) {
+  lang <- match.arg(lang)
+  for (nombre in names(archivos)) {
+    cat("\n", sprintf(upset_text[[lang]]$diag_hdr, nombre), "\n", sep = "")
+    df <- read.csv(archivos[[nombre]], stringsAsFactors = FALSE)
+    conteo <- table(df$significant)
+    cat(upset_text[[lang]]$diag_cnt, "\n"); print(conteo)
+  }
+}
+```
+
+
+### Generación de UpSet plots
+
+Esta función crea visualizaciones UpSet para identificar los patrones de solapamiento entre genes diferencialmente expresados en múltiples comparaciones. La función puede generar diagramas tanto para genes sobre-expresados (up-regulated) como sub-expresados (down-regulated).
+```{r}
+
+# Función para crear UpSet plot de DESeq2
+crear_upset_deseq2 <- function(archivos, tipo = c("up","down"), lang = c("es","en")) {
+  tipo <- match.arg(tipo); lang <- match.arg(lang)
+  # Crear lista para almacenar genes
+  lista_genes <- list()
+  
+  # Procesar cada archivo
+  for (nombre in names(archivos)) {
+    # Leer el archivo CSV
+    df <- read.csv(archivos[[nombre]])
+    
+    # Filtrar según el tipo (up o down)
+    if (tipo == "up") {
+      genes <- df$gene_name[df$significant == "Up"]
+    } else if (tipo == "down") {
+      genes <- df$gene_name[df$significant == "Down"]
+    } else {
+      stop("Tipo debe ser 'up' o 'down'")
+    }
+    
+    # Almacenar genes únicos
+    lista_genes[[nombre]] <- unique(genes)
+  }
+  
+  # Crear matriz de presencia/ausencia
+  todos_genes <- unique(unlist(lista_genes))
+  
+  # Crear matriz de presencia
+  matriz_presencia <- matrix(0, 
+                             nrow = length(todos_genes), 
+                             ncol = length(lista_genes))
+  rownames(matriz_presencia) <- todos_genes
+  colnames(matriz_presencia) <- names(lista_genes)
+  
+  # Rellenar matriz
+  for (i in seq_along(lista_genes)) {
+    indices <- match(lista_genes[[i]], rownames(matriz_presencia))  # Buscar índices de los genes en la matriz
+    indices <- indices[!is.na(indices)]  # Filtrar valores NA para evitar errores
+    matriz_presencia[indices, i] <- 1
+  }
+  
+  # Convertir a dataframe
+  df_presencia <- as.data.frame(matriz_presencia)
+  
+  # lLimpiar  nombres
+  nombres_sets <- colnames(df_presencia)
+  nombres_sets_limpios <- gsub("_", " ", nombres_sets, fixed = TRUE)
+  colnames(df_presencia) <- nombres_sets_limpios
+  
+  # Etiquetas en español según tipo
+  # etiqueta_y <- if (tipo == "up") "Número de genes sobreexpresados"
+  #               else               "Número de genes subexpresados"
+  #etiqueta_x <- "N de genes por comparación"
+  
+  # titulo de la fgura
+   titulo_fig <- if (tipo == "up") 
+     upset_text[[lang]]$title_up 
+   else 
+     upset_text[[lang]]$title_down
+  
+  
+  # Calcular el tamaño máximo de los sets para escalar el eje
+max_set_size <- max(sapply(lista_genes, length))
+# Añadimos un 20% de espacio extra (puedes ajustar este valor)
+escala_maxima <- max_set_size * 1.2 
+
+ main_col   <- if (tipo == "up") "#Cc3311" else "#0077bb"
+  
+  # Crear UpSet plot
+  
+  upset_plot <- upset(
+              df_presencia, 
+              sets = colnames(df_presencia),
+              sets.bar.color = "#5cc0c0",
+              order.by = "freq", 
+              empty.intersections = "on",
+              main.bar.color = main_col,
+              mainbar.y.max = 530,
+              mainbar.y.label = upset_text[[lang]]$y_label,
+              sets.x.label = upset_text[[lang]]$x_label,
+              text.scale = 1,
+              point.size = 2.5,
+              line.size = 1.0,
+              mb.ratio = c(0.6, 0.4),
+              set_size.show = TRUE,
+              #main.bar.color.alpha = 0.7,
+              matrix.color = main_col,
+              set_size.scale_max = escala_maxima, # Aumenta el límite del eje para dar espacio
+  )
+ 
+  fname_png <- sprintf("upset_%s_regulated_genes_%s.png",  tipo, lang)
+  fname_pdf <- sprintf("upset_%s_regulated_genes_%s.pdf",  tipo, lang)
+  
+  png(fname_png, width = 1400, height = 800, res = 150)
+  print(upset_plot)
+grid.text(titulo_fig, 
+          x = 0.6, y = 0.95,  # Posición: centro horizontal, arriba
+          gp = gpar(fontsize = 16, fontface = "bold"))  
+dev.off()
+  
+  cat("\nUpSet plot guardado como:", fname_png)
+  
+  nombre_archivo <- paste0("upset_", tipo, "_regulated_genes.pdf")
+  pdf(fname_pdf, width = 10, height = 6) 
+  print(upset_plot)
+grid.text(titulo_fig, 
+          x = 0.6, y = 0.95,  # Posición: centro horizontal, arriba
+          gp = gpar(fontsize = 16, fontface = "bold"))  
+dev.off()
+  
+  cat("\nUpSet plot guardado como:", fname_pdf)
+  
+  # Devolver información adicional
+  return(list(
+    plot = upset_plot,
+    total_genes = length(todos_genes),
+    genes_por_comparacion = sapply(lista_genes, length)
+  ))
+}
+
+```
+
+
+## Análisis de datos
+
+### Definicion de aechivos de entrada
+
+Primero, definimos los archivos de resultados de DESeq2 para cada una de nuestras comparaciones experimentales.
+
+```{r}
+archivos <- list(
+  "U5A_vs_CTRL" = "../deseq2_resultsA.csv",
+  "U5B_vs_CTRL" = "../deseq2_resultsB.csv",
+  "U5D_vs_CTRL" = "../deseq2_resultsD.csv",
+  "U5E_vs_CTRL" = "../deseq2_resultsE.csv",
+  "U5F_vs_CTRL" = "../deseq2_resultsF.csv"
+)
+
+
+```
+### Diagnóstico inicial
+
+Realizamos un diagnóstico de los archivos para verificar la cantidad de genes up y down-regulated en cada comparación.
+```{r}
+diagnosticar_archivos(archivos, lang = "es")
+diagnosticar_archivos(archivos, lang = "en")
+```
+
+### Análisis de genes sobre-expresados (Up-regulated)
+
+Creamos y visualizamos el UpSet plot para genes sobre-expresados a través de las cinco comparaciones.
+```{r}
+# Crear UpSet plots para genes up-regulated y down-regulated
+resultado_up_es <- crear_upset_deseq2(archivos, "up",   lang = "es")
+
+# Display the plot
+resultado_up_es$plot
+
+# Imprimir información adicional
+print("Resumen de genes up-regulated:")
+print(resultado_up_es$genes_por_comparacion)
+
+# Crear UpSet plots para genes up-regulated y down-regulated
+resultado_up_en <- crear_upset_deseq2(archivos, "up",    lang = "en")
+
+# Display the plot
+resultado_up_en$plot
+
+# Imprimir información adicional
+print("Resumen de genes up-regulated:")
+print(resultado_up_en$genes_por_comparacion)
+
+
+
+```
+### Análisis de genes sub-expresados (Down-regulated)
+
+A continuación, realizamos el mismo análisis para genes sub-expresados.
+```{r}
+# Crear UpSet plots para genes up-regulated y down-regulated
+resultado_down_es <- crear_upset_deseq2(archivos, "down",   lang = "es")
+
+# Display the plot
+resultado_down_es$plot
+
+# Imprimir información adicional
+print("Resumen de genes up-regulated:")
+print(resultado_down_es$genes_por_comparacion)
+
+# Crear UpSet plots para genes up-regulated y down-regulated
+resultado_down_en <- crear_upset_deseq2(archivos, "down",   lang = "en")
+
+# Display the plot
+resultado_down_en$plot
+
+# Imprimir información adicional
+print("Resumen de genes up-regulated:")
+print(resultado_down_en$genes_por_comparacion)
+```
+
+
+# Apilar cosas
+
+```{r}
+# 
+# library(png)
+# 
+# plot_to_grob_raster <- function(plot_obj, width = 1600, height = 800, res = 150) {
+#   tf <- tempfile(fileext = ".png")
+#   png(tf, width = width, height = height, res = res)
+#   print(plot_obj)           # imprime tu UpSet tal cual
+#   dev.off()
+#   img <- png::readPNG(tf)   # lee imagen
+#   file.remove(tf)
+#   grid::rasterGrob(img, interpolate = TRUE)
+# }
+# 
+# g_up   <- plot_to_grob_raster(resultado_up$plot)
+# g_down <- plot_to_grob_raster(resultado_down$plot)
+# 
+# fig_up_down <- gridExtra::arrangeGrob(
+#   g_up, g_down,
+#   ncol = 1, heights = c(1, 1),
+#   top = grid::textGrob(
+#     "Intersecciones de genes DE: Sobreexpresados (arriba) y Subexpresados (abajo)",
+#     gp = grid::gpar(fontsize = 16, fontface = "bold")
+#   )
+# )
+# 
+# png("upset_DESeq2_up_y_down.png", width = 1600, height = 1800, res = 150)
+# grid::grid.newpage(); grid::grid.draw(fig_up_down); dev.off()
+# 
+# pdf("upset_DESeq2_up_y_down.pdf", width = 11, height = 14)
+# grid::grid.newpage(); grid::grid.draw(fig_up_down); dev.off()
+
+```
+
+
+

@@ -1,0 +1,347 @@
+---
+title: "heatmap y clustering"
+author: "Valery Chaparro"
+date: "2025-06-30"
+output:
+  pdf_document: default
+  html_document:
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r}
+# Librerías necesarias
+library(pheatmap)
+library(RColorBrewer)
+library(grid)
+
+```
+
+```{r}
+
+generar_heatmap_psi <- function(
+  datos,
+  nombre = NULL,                  # prefijo archivos
+  normalizacion = "none",         # "none", "zscore", "center"
+  distancia = "correlation",      # "correlation", "euclidean", etc.
+  metodo_clustering = "average",  # "average", "complete", "ward.D2", etc.
+  top_varianza = NULL,            # top N eventos más variables
+  cluster_filas = 1,              # cutree_rows
+  cluster_columnas = 1,           # cutree_cols
+  saturacion = NULL,              # p.ej. 0.6 -> [-0.6, 0.6]
+  cond_levels = c("CTRL","A","B","D","E","F"),  # Set 1
+  lang = c("es","en")            # idioma de etiquetas
+) {
+  lang <- match.arg(lang)
+  
+   # --- Títulos según idioma ---
+  titulo <- if (lang == "es") {
+    "Clustering Jerárquico de Eventos de Splicing Alternativo"
+  } else {
+    "Hierarchical Clustering of Alternative Splicing Events"
+  }
+
+  # --- nombres salida ---
+  nombre <- if (is.null(nombre)) "" else paste0(nombre, "_")
+  nombre_base <- paste0(
+    nombre, "heatmap_psi",
+    "_norm-", normalizacion,
+    "_dist-", distancia,
+    "_met-",  metodo_clustering
+  )
+  nombre_pdf <- paste0(nombre_base, "_",lang,".pdf")
+  nombre_png <- paste0(nombre_base, "_",lang,".png")
+
+  # --- separar datos ---
+  if (!"Tipo_Evento" %in% names(datos)) {
+    warning("No existe la columna 'Tipo_Evento'. Se generará sin anotación de filas.")
+    valores <- as.data.frame(datos, check.names = FALSE)
+    Tipo_Evento <- NULL
+  } else {
+    Tipo_Evento <- datos$Tipo_Evento
+    valores <- datos[, setdiff(names(datos), "Tipo_Evento"), drop = FALSE]
+  }
+  # fuerza numérico
+  valores <- data.matrix(valores)
+
+  # --- parseo solo para ordenar (no renombra colnames) ---
+  cn <- colnames(valores)
+  base_names <- sub("^[aA]?PSI[_-]?", "", cn)  # quita PSI_/aPSI_ para mostrar
+  cond_raw <- toupper(sub("([A-Za-z]+)[0-9]+$", "\\1", base_names))
+  rep_raw  <- suppressWarnings(as.integer(sub("^[A-Za-z]+", "", base_names)))
+  rep_raw[is.na(rep_raw)] <- max(c(rep_raw, 0), na.rm = TRUE) + 1
+
+  # filtrar a Set 1 si hay otras columnas
+  keep_cols <- cond_raw %in% cond_levels
+  if (any(!keep_cols)) {
+    valores    <- valores[, keep_cols, drop = FALSE]
+    cn         <- cn[keep_cols]
+    base_names <- base_names[keep_cols]
+    cond_raw   <- cond_raw[keep_cols]
+    rep_raw    <- rep_raw[keep_cols]
+  }
+
+  # ordenar por condición y réplica
+  o <- order(factor(cond_raw, levels = cond_levels), rep_raw, na.last = TRUE)
+  valores    <- valores[, o, drop = FALSE]
+  cond       <- cond_raw[o]
+  cn         <- cn[o]
+  base_names <- base_names[o]
+
+  # --- anotación columnas ---
+  etiqueta_cond <- if (lang == "es") "Condición" else "Condition"
+  anotacion_columnas <- data.frame(Condicion = cond, check.names = FALSE)
+  names(anotacion_columnas) <- etiqueta_cond
+  rownames(anotacion_columnas) <- colnames(valores)
+
+  # --- colores por variante (tus colores fijos) ---
+  pal_var <- c(
+    "CTRL" = "#2E86AB",
+    "A"    = "#e25819",
+    "B"    = "#5a7172",
+    "D"    = "#02d539",
+    "E"    = "#6f18d7",
+    "F"    = "#eb4b93"
+  )
+  cond_presentes <- intersect(unique(cond), names(pal_var))
+  colores_condiciones <- pal_var[cond_presentes]
+  names(colores_condiciones) <- cond_presentes
+  colores_anotacion_col <- list()
+  colores_anotacion_col[[etiqueta_cond]] <- colores_condiciones
+
+  # --- top varianza (opcional) ---
+  if (!is.null(top_varianza)) {
+    v <- apply(valores, 1, var, na.rm = TRUE)
+    top_idx <- head(order(v, decreasing = TRUE), top_varianza)
+    valores <- valores[top_idx, , drop = FALSE]
+    if (!is.null(Tipo_Evento)) Tipo_Evento <- Tipo_Evento[top_idx]
+  }
+
+  # --- normalización ---
+  colores <- rev(brewer.pal(11, "RdBu"))
+  if (normalizacion == "zscore") {
+    filas_validas <- apply(valores, 1, function(x) !all(is.na(x)) && var(x, na.rm = TRUE) > 0)
+    if (!any(filas_validas)) stop("No hay filas válidas para z-score.")
+    valores <- valores[filas_validas, , drop = FALSE]
+    if (!is.null(Tipo_Evento)) Tipo_Evento <- Tipo_Evento[filas_validas]
+    datos_hm <- t(apply(valores, 1, function(x) as.numeric(scale(x))))
+    rownames(datos_hm) <- rownames(valores); colnames(datos_hm) <- colnames(valores)
+  } else if (normalizacion == "center") {
+    filas_validas <- apply(valores, 1, function(x) !all(is.na(x)))
+    if (!any(filas_validas)) stop("No hay filas válidas para centrado.")
+    valores <- valores[filas_validas, , drop = FALSE]
+    if (!is.null(Tipo_Evento)) Tipo_Evento <- Tipo_Evento[filas_validas]
+    datos_hm <- t(apply(valores, 1, function(x) x - mean(x, na.rm = TRUE)))
+    rownames(datos_hm) <- rownames(valores); colnames(datos_hm) <- colnames(valores)
+  } else {
+    datos_hm <- as.matrix(valores)
+    colores <- c("white", "red")
+  }
+
+  # --- chequeos ---
+  cat("Resumen de valores del heatmap:\n"); print(summary(as.vector(datos_hm)))
+  cat("SD:", sd(datos_hm, na.rm = TRUE), "\n")
+
+  filas_ok <- !apply(is.na(datos_hm), 1, all)
+  cols_ok  <- !apply(is.na(datos_hm), 2, all)
+  if (!any(filas_ok) || !any(cols_ok)) stop("Datos insuficientes tras normalización.")
+  datos_hm <- datos_hm[filas_ok, cols_ok, drop = FALSE]
+  if (!is.null(Tipo_Evento)) Tipo_Evento <- Tipo_Evento[filas_ok]
+  if (sum(cols_ok) < nrow(anotacion_columnas)) {
+    anotacion_columnas <- anotacion_columnas[cols_ok, , drop = FALSE]
+  }
+
+  # --- anotación filas (Tipo de evento) con RAINBOW ---
+  etiqueta_evt <- if (lang == "es") "Tipo de evento" else "Event type"
+  if (!is.null(Tipo_Evento)) {
+    anotacion_filas <- data.frame(Tipo_Evento = Tipo_Evento, check.names = FALSE)
+    names(anotacion_filas) <- etiqueta_evt
+    rownames(anotacion_filas) <- rownames(datos_hm)
+
+    tipos_unicos <- unique(Tipo_Evento)
+    pal_evt <- setNames(rainbow(length(tipos_unicos)), tipos_unicos)
+    colores_anotacion_fila <- list()
+    colores_anotacion_fila[[etiqueta_evt]] <- pal_evt
+  } else {
+    anotacion_filas <- NULL
+    colores_anotacion_fila <- NULL
+  }
+
+  # --- paleta y saturación ---
+  paleta <- colorRampPalette(colores)(100)
+  my_breaks <- NA
+  if (!is.null(saturacion) && is.numeric(saturacion)) {
+    cat("Saturación: [-", saturacion, ", ", saturacion, "]\n", sep = "")
+    my_breaks <- seq(-saturacion, saturacion, length.out = 101)
+  }
+
+  # --- labels “bonitos” sin PSI_/aPSI_ ---
+  labels_col <- base_names
+
+  # --- pheatmap ---
+  heatmap_result <- pheatmap(
+    datos_hm,
+    main = titulo,      
+    clustering_distance_rows = distancia,
+    clustering_distance_cols = distancia,
+    clustering_method = metodo_clustering,
+    scale = "none",
+    annotation_row = anotacion_filas,
+    annotation_col = anotacion_columnas,
+    annotation_colors = c(colores_anotacion_fila, colores_anotacion_col),
+    color  = paleta,
+    breaks = my_breaks,
+    show_rownames = FALSE,
+    show_colnames = TRUE,
+    labels_col = labels_col,
+    fontsize = 16,
+    fontsize_col = 14,
+    fontsize_row = 10,
+    angle_col = 45, 
+    cutree_rows = cluster_filas,
+    cutree_cols = cluster_columnas,
+    treeheight_row = 65,    
+    treeheight_col = 60,  
+    border_color = NA,
+    cellwidth = NA,
+    cellheight = NA,
+    silent = TRUE
+  )
+
+  # --- guardar ---
+  pdf(nombre_pdf, width = 14, height = 12, pointsize = 12)
+  grid.newpage(); grid.draw(heatmap_result$gtable); dev.off()
+
+  png(nombre_png, width = 3500, height = 3000, res = 300, pointsize = 14)
+  grid.newpage(); grid.draw(heatmap_result$gtable); dev.off()
+
+  # mostrar en notebook/doc
+  grid.newpage(); grid.draw(heatmap_result$gtable)
+
+  cat("Heatmap generado ✅\n")
+  cat("Dimensiones finales:", nrow(datos_hm), "x", ncol(datos_hm), "\n")
+  cat("Archivos:", nombre_pdf, "y", nombre_png, "\n")
+
+  invisible(list(
+    heatmap_result = heatmap_result,
+    datos_transformados = datos_hm,
+    anotacion_columnas = anotacion_columnas
+  ))
+}
+
+
+```
+
+
+
+
+//////////////////////////////////////////
+  pruebas varinza por grupos, 1500
+//////////////////////////////////////////
+
+
+
+
+```{r}
+datos_2 <- read.csv("../../psi_top_eventos_completos_1500_sin_NS.csv", header = TRUE, row.names = 1)
+```
+
+
+# euclidean ward2
+
+
+
+
+```{r}
+
+# me gusta 7,6
+# EEEEESSSSSTTTTTEEEEE
+resultados <- generar_heatmap_psi(
+  datos_2,
+  nombre = "varXGrupos",
+  normalizacion = "zscore",
+  distancia = "euclidean",
+  metodo_clustering = "ward.D2",
+  top_varianza = NULL,  # opcional: solo eventos con mayor varianza
+  7,5,3, 
+  cond_levels = c("CTRL","A","B","D","E","F"),
+  lang = "es"
+)
+
+datos_hm_trans <- resultados$datos_transformados
+
+# 3) Si es matriz, conviértela y guarda las rownames (IDs) como primera columna
+library(tibble)
+if (is.matrix(datos_hm_trans)) {
+  df <- as.data.frame(datos_hm_trans)
+  df <- rownames_to_column(df, var = "ID")  # o "evento", como prefieras
+} else {
+  df <- datos_hm_trans
+}
+
+write.csv(df, "varXGrupos_datos_transformados.csv")
+
+generar_heatmap_psi(
+  datos_2,
+  nombre = "varXGrupos",
+  normalizacion = "zscore",
+  distancia = "euclidean",
+  metodo_clustering = "ward.D2",
+  top_varianza = NULL,  # opcional: solo eventos con mayor varianza
+  7,5,3, 
+  cond_levels = c("CTRL","A","B","D","E","F"),
+  lang = "en"
+)
+# revisar z score  (supset, probar en clustvits, sin transformar)  (hay que hacerlo por fila, no por columna, revisra si lo hice mal, es lo mas porbable)
+# extare los eventos que sobresalen pero en varianza por grupos 
+```
+
+
+
+# euclidean average
+## average queda descartado por no manejar bien los eventos de splicng 
+```{r}
+
+
+
+# generar_heatmap_psi(
+#   datos,
+#   normalizacion = "center",
+#   distancia = "euclidean",
+#   metodo_clustering = "average",
+#   top_varianza = NULL  # opcional: solo eventos con mayor varianza
+# )
+
+```
+
+```{r}
+
+
+
+# generar_heatmap_psi(
+#   datos,
+#   normalizacion = "none",
+#   distancia = "euclidean",
+#   metodo_clustering = "average",
+#   top_varianza = NULL  # opcional: solo eventos con mayor varianza
+# )
+
+```
+
+```{r}
+
+
+
+# generar_heatmap_psi(
+#   datos,
+#   normalizacion = "zscore",
+#   distancia = "euclidean",
+#   metodo_clustering = "average",
+#   top_varianza = NULL  # opcional: solo eventos con mayor varianza
+# )
+
+```

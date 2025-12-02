@@ -1,0 +1,7 @@
+sample_id,fastq,fastq2,condition,trimmed_fastq,trimmed_fastq2
+SRR2532321,/Data_tesis/SRR2532321_1.fastq.gz,/Data_tesis/SRR2532321_2.fastq.gz,luminal,,
+SRR2532327,/Data_tesis/SRR2532327_1.fastq.gz,/Data_tesis/SRR2532327_2.fastq.gz,luminal,,
+SRR2532338,/Data_tesis/SRR2532338_1.fastq.gz,/Data_tesis/SRR2532338_2.fastq.gz,luminal,,
+SRR2532362,/Data_tesis/SRR2532362_1.fastq.gz,/Data_tesis/SRR2532362_2.fastq.gz,luminal,,
+SRR2532363,/Data_tesis/SRR2532363_1.fastq.gz,/Data_tesis/SRR2532363_2.fastq.gz,luminal,,
+SRR2532390,/Data_tesis/SRR2532390_1.fastq.gz,/Data_tesis/SRR2532390_2.fastq.gz,luminal,,

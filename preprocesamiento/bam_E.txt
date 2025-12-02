@@ -1,0 +1,1 @@
+/Resultados_U5E_vs_CTRL/samtools/E1.sorted.bam,/Resultados_U5E_vs_CTRL/samtools/E2.sorted.bam,/Resultados_U5E_vs_CTRL/samtools/E3.sorted.bam,/Resultados_U5E_vs_CTRL/samtools/E4.sorted.bam

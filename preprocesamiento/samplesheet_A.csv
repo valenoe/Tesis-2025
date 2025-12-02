@@ -1,0 +1,10 @@
+sample_id,fastq,fastq2,condition,trimmed_fastq,trimmed_fastq2
+CTRL1,/Data_tesis/CTRL1/CTRL1_1.fq.gz,/Data_tesis/CTRL1/CTRL1_2.fq.gz,control,,
+CTRL2,/Data_tesis/CTRL2/CTRL2_1.fq.gz,/Data_tesis/CTRL2/CTRL2_2.fq.gz,control,,
+CTRL3,/Data_tesis/CTRL3/CTRL3_1.fq.gz,/Data_tesis/CTRL3/CTRL3_2.fq.gz,control,,
+CTRL4,/Data_tesis/CTRL4/CTRL4_1.fq.gz,/Data_tesis/CTRL4/CTRL4_2.fq.gz,control,,
+A1,/Data_tesis/A1/A1_1.fq.gz,/Data_tesis/A1/A1_2.fq.gz,treatment,,
+A2,/Data_tesis/A2/A2_1.fq.gz,/Data_tesis/A2/A2_2.fq.gz,treatment,,
+A3,/Data_tesis/A3/A3_1.fq.gz,/Data_tesis/A3/A3_2.fq.gz,treatment,,
+A4,/Data_tesis/A4/A4_1.fq.gz,/Data_tesis/A4/A4_2.fq.gz,treatment,,
+

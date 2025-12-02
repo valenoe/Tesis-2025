@@ -1,0 +1,944 @@
+---
+title: "Analisis de enriquecimiento de genes con clusterprofiler"
+subtitle: "U5A vs CTRL, pvalue por log2FoldChange" 
+author: "Arturo Soto y Valery Chaparro"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+## Cargar librerías y funciones
+```{r, message=FALSE, warning=FALSE}
+library(DESeq2)
+library(readr)
+library(pheatmap)
+library(RColorBrewer)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(AnnotationDbi)
+library(enrichplot)
+library(ReactomePA)
+library(KEGGREST)
+library(biomaRt)
+library(tibble)
+library(ggridges)
+library(ggplot2)
+library(dplyr)
+library(DOSE)
+library(AnnotationHub)
+library(MeSHDbi)
+library(viridis)
+library(openxlsx)
+library(stringr)
+library(patchwork)
+library(msigdbr)
+
+set.seed(123)
+```
+## DESeq2
+```{r, message=FALSE, warning=FALSE}
+
+#obtener resultados de DESeq2 de archivos csv
+
+get_deseq2 <- function(ruta){
+  
+  res_df <- read.csv(ruta, header = TRUE, sep = ",", stringsAsFactors = FALSE)
+
+  res_df <- res_df %>%
+    dplyr::select(gene_id, log2FoldChange, pvalue, padj, stat) %>%
+    dplyr::rename(Gene = gene_id) %>%
+    dplyr::rename(stat = stat) %>%
+    dplyr::mutate(stat = as.numeric(stat)) %>%
+    dplyr::mutate(log2FoldChange = as.numeric(log2FoldChange)) %>%
+    dplyr::mutate(pvalue = as.numeric(pvalue)) %>%
+    dplyr::mutate(padj = as.numeric(padj))
+
+return(res_df)
+}
+  
+
+  
+
+
+```
+
+## Obtener lista de genes preranked
+```{r, message=FALSE, warning=FALSE}
+get_lista_genes <- function(res_df, opcion, ruta_resultados) {
+  
+  # opcion de preranked
+  if (opcion == "stat") {
+    res_df$valor <- res_df$stat
+  } else if (opcion == "pvalue") {
+    res_df$valor <- -log10(res_df$pvalue + 1e-10) * sign(res_df$log2FoldChange)
+  } else if (opcion == "log2fc_x_pvale") {
+    res_df$valor <- -log10(res_df$pvalue + 1e-10) * res_df$log2FoldChange
+  }else if (opcion == "log2FoldChange") {
+    res_df$valor <- res_df$log2FoldChange
+  }
+
+  # Lista de con ENSEMBL IDs
+
+  lista_genes <- res_df$valor
+  names(lista_genes) <- sub("\\..*", "", res_df$Gene)
+  lista_genes <- na.omit(lista_genes)
+  lista_genes <- sort(lista_genes, decreasing = TRUE)
+  lista_genes_ensembl <- lista_genes
+
+
+  # Lista de con Entrez IDs
+  # Limpiar ENSEMBL IDs si tienen sufijos como ".1"
+  res_df$Gene <- sub("\\..*", "", res_df$Gene)
+
+  # Ordenar por la magnitud del estadístico para quedarte con el más informativo
+  res_df <- res_df[order(-abs(res_df$valor)), ]
+
+  # Mapear ENSEMBL → ENTREZID
+  ids <- bitr(res_df$Gene,
+              fromType = "ENSEMBL",
+              toType = "ENTREZID",
+              OrgDb = org.Hs.eg.db)
+
+
+  # Filtrar NAs y quedarte con la mejor coincidencia por ENSEMBL
+  ids_unique <- ids[!is.na(ids$ENTREZID), ]
+  ids_unique <- ids_unique[!duplicated(ids_unique$ENSEMBL), ]
+
+  # Unir con resultados de DESeq2
+  res_ids <- merge(res_df, ids_unique, by.x = "Gene", by.y = "ENSEMBL")
+  res_ids <- res_ids[!duplicated(res_ids$ENTREZID), ]
+  lista_genes_entrez <- res_ids$valor
+  names(lista_genes_entrez) <- res_ids$ENTREZID
+  lista_genes_entrez <- sort(na.omit(lista_genes_entrez), decreasing = TRUE)
+
+  ## lista de genes symbols
+  ids <- bitr(res_df$Gene,
+              fromType = "ENSEMBL",
+              toType = "SYMBOL",
+              OrgDb = org.Hs.eg.db)
+
+  # Filtrar NAs y quedarte con la mejor coincidencia por ENSEMBL
+  ids_unique <- ids[!is.na(ids$SYMBOL), ]
+  ids_unique <- ids_unique[!duplicated(ids_unique$ENSEMBL), ]
+
+  # Unir con resultados de DESeq2
+  res_ids <- merge(res_df, ids_unique, by.x = "Gene", by.y = "ENSEMBL")
+
+
+  # Eliminar duplicados por SYMBOL (importante para evitar warning de fgsea)
+  res_ids <- res_ids[!duplicated(res_ids$SYMBOL), ]
+
+  # Crear vector de ranking
+  genes_symbols <- res_ids$valor
+  names(genes_symbols) <- res_ids$SYMBOL
+  genes_symbols <- sort(na.omit(genes_symbols), decreasing = TRUE)
+  # Informar cantidad de genes
+
+  cat("Genes originales:", length(res_df$Gene), "\n")
+  cat("Genes mapeados a SYMBOL (únicos):", length(genes_symbols), "\n")
+
+  ## hallmark gene set
+
+  hallmark_df <- msigdbr(species = "Homo sapiens", collection = "H") %>%
+    dplyr::select(gs_name, gene_symbol)
+
+
+  listas_genes <- list(
+    ensembl = lista_genes_ensembl,
+    entrez = lista_genes_entrez,
+    symbol = genes_symbols,
+    hallmark_df = hallmark_df
+  )
+
+  # save lista_genes in excel
+  wb <- createWorkbook()
+  for (name in names(listas_genes)) {
+    sheet_name <- gsub("_", " ", name)
+    addWorksheet(wb, sheetName = sheet_name)
+    writeData(wb, sheet = sheet_name, listas_genes[[name]])
+  }
+  saveWorkbook(wb, file = file.path(ruta_resultados, "lista_genes.xlsx"), overwrite = TRUE)
+
+  return(listas_genes)
+
+
+}
+```
+
+
+
+## Enriquecimientos
+
+```{r, message=FALSE, warning=FALSE, error=TRUE}
+is_enriched <- function(ego) {
+  !is.null(ego) && inherits(ego, "gseaResult") && nrow(as.data.frame(ego)) > 0
+}
+
+enrichment <- function(lista_genes){
+
+  ego_BP <- gseGO(lista_genes$ensembl,
+              OrgDb = org.Hs.eg.db,
+              keyType = "ENSEMBL",
+              ont = "BP",
+              pvalueCutoff = 0.05,
+              pAdjustMethod = "BH",
+              seed = TRUE,
+              minGSSize = 10,
+              maxGSSize = 500
+              )
+
+
+  ego_MF <- gseGO(lista_genes$ensembl,
+                OrgDb = org.Hs.eg.db,
+                keyType = "ENSEMBL",
+                ont = "MF",
+                pvalueCutoff = 0.05,
+                pAdjustMethod = "BH",
+                seed = TRUE,
+                minGSSize = 10,
+              maxGSSize = 500
+                )
+
+  ego_CC <- gseGO(lista_genes$ensembl,
+                OrgDb = org.Hs.eg.db,
+                keyType = "ENSEMBL",
+                ont = "CC",
+                pvalueCutoff = 0.05,
+                pAdjustMethod = "BH",
+                seed = TRUE,
+                minGSSize = 10,
+              maxGSSize = 500
+                )
+
+
+  ego_kegg <- gseKEGG(
+              geneList = lista_genes$entrez,
+              organism = "hsa",
+              pvalueCutoff = 0.05,
+              pAdjustMethod = "BH",
+              seed = TRUE,
+              minGSSize = 10,
+              maxGSSize = 500
+  )
+
+  ego_gseDO <- gseDO(
+              geneList = lista_genes$entrez,
+              pvalueCutoff = 0.05,
+              pAdjustMethod = "BH",
+              minGSSize = 10,
+              maxGSSize = 500,
+              seed = TRUE
+            )
+
+
+  ego_reactome <- gsePathway(
+              geneList = lista_genes$entrez,
+              organism = "human",
+              pvalueCutoff = 0.05,
+              pAdjustMethod = "BH",
+              minGSSize = 10,
+              maxGSSize = 500,
+              seed = TRUE
+  )
+
+  gsea_hallmark <- GSEA(
+            geneList = lista_genes$symbol,
+            TERM2GENE = lista_genes$hallmark_df,
+            pvalueCutoff = 0.05,
+            seed = TRUE,
+            minGSSize = 10,
+            maxGSSize = 500
+  )
+
+  enrich_list <- list(
+    ego_BP        = ego_BP,
+    ego_MF        = ego_MF,
+    ego_CC        = ego_CC,
+    ego_kegg      = ego_kegg,
+    ego_gseDO     = ego_gseDO,
+    ego_reactome  = ego_reactome,
+    gsea_hallmark = gsea_hallmark
+  )
+
+}
+
+```
+
+## Procesar resultados de enriquecimiento
+```{r, message=FALSE, warning=FALSE, error=TRUE}
+procesar_enrichment <- function(lista_enrich, keyType = "ENSEMBL", cutoff = 0.8, select_by = "p.adjust") {
+  # --- Diccionario de siglas con capitalización correcta ---
+  sigla_map <- c(
+    "Ncrna"   = "ncRNA",  "Rrna"   = "rRNA",  "Mrna" = "mRNA",  "Trna" = "tRNA",
+    "Snrna"   = "snRNA",  "Snorna" = "snoRNA","Dna"  = "DNA",   "Rna"  = "RNA",
+    "Atp"     = "ATP",    "Gtp"    = "GTP",   "Igf"  = "IGF",   "Igfbps" = "IGFBPs",
+    "Ecm"     = "ECM",    "Mzt"    = "MZT",   "L1"   = "L1",    "Mtorc1" = "mTORC1",
+    "E2f"     = "E2F",    "Myc"    = "MYC",  "Kras" = "KRAS",  "G2m"   = "G2/M",
+    "L13a"    = "L13a"
+  )
+
+  # --- Función para corregir capitalización de siglas ---
+  correct_acronyms <- function(text_vector, acronyms_map) {
+    result <- stringr::str_to_sentence(text_vector)
+    for (wrong in names(acronyms_map)) {
+      right <- acronyms_map[[wrong]]
+      result <- stringr::str_replace_all(
+        result,
+        regex(paste0("\\b", wrong, "\\b")),
+        right
+      )
+    }
+    result
+  }
+
+  # --- Procesamiento de ontologías GO ---
+  procesar_go <- function(ego) {
+    if (is.null(ego) || nrow(as.data.frame(ego)) == 0) {
+      message("⚠️  Saltando GO: objeto vacío o sin resultados.")
+      return(NULL)
+    }
+    tryCatch({
+      ego %>%
+        simplify(cutoff = cutoff, by = select_by, select_fun = min) %>%
+        pairwise_termsim() %>%
+        setReadable(org.Hs.eg.db, keyType = keyType)
+    }, error = function(e) {
+      message("⚠️  Error procesando GO: ", e$message)
+      NULL
+    })
+  }
+
+  # --- Procesamiento de KEGG, DO, Reactome ---
+  procesar_others <- function(ego) {
+    if (is.null(ego) || nrow(as.data.frame(ego)) == 0) {
+      message("⚠️  Saltando enriquecimiento: objeto vacío o sin resultados.")
+      return(NULL)
+    }
+    tryCatch({
+      ego %>%
+        pairwise_termsim() %>%
+        setReadable(org.Hs.eg.db, keyType = "ENTREZID")
+    }, error = function(e) {
+      message("⚠️  Error procesando enriquecimiento: ", e$message)
+      NULL
+    })
+  }
+
+  # --- Función para corregir la columna Description en cada objeto ---
+  fix_descriptions <- function(ego_obj) {
+    if (is.null(ego_obj)) return(NULL)
+    res <- ego_obj@result
+    if ("Description" %in% colnames(res)) {
+      res$Description <- correct_acronyms(res$Description, sigla_map)
+      ego_obj@result <- res
+    }
+    ego_obj
+  }
+
+  # --- Llamadas de procesamiento ---
+  lista_enrich$ego_BP       <- procesar_go(lista_enrich$ego_BP)
+  lista_enrich$ego_MF       <- procesar_go(lista_enrich$ego_MF)
+  lista_enrich$ego_CC       <- procesar_go(lista_enrich$ego_CC)
+  lista_enrich$ego_kegg     <- procesar_others(lista_enrich$ego_kegg)
+  lista_enrich$ego_gseDO    <- procesar_others(lista_enrich$ego_gseDO)
+  lista_enrich$ego_reactome <- procesar_others(lista_enrich$ego_reactome)
+
+  # --- Corrección de descripciones ---
+  for (nm in names(lista_enrich)) {
+    lista_enrich[[nm]] <- fix_descriptions(lista_enrich[[nm]])
+  }
+
+  lista_enrich
+}
+
+```
+## Guardar datos de enriquecimeinto en un archivo
+```{r, message=TRUE, warning=FALSE}
+save_ego_all <- function(ego_named_list, ruta_base, excel_name = "enriquecimientos.xlsx") {
+  dir.create(ruta_base, showWarnings = FALSE, recursive = TRUE)
+  wb <- createWorkbook()
+  
+  for (nombre in names(ego_named_list)) {
+    ego <- ego_named_list[[nombre]]
+    df <- as.data.frame(ego)
+    
+    # Limpia el nombre de la hoja: remueve prefijos comunes
+    nombre_hoja <- gsub("^ego_", "", nombre)
+    
+    if(excel_name == "enriquecimientos_RAW.xlsx"){
+      nombre_hoja <- paste0(nombre_hoja, "_raw")
+    }
+    
+    # Guardar TSV
+    ruta_tsv <- file.path(ruta_base, paste0(nombre_hoja, ".tsv"))
+    write.table(df, file = ruta_tsv, sep = "\t", row.names = FALSE, quote = FALSE, fileEncoding = "UTF-8")
+    
+    # Agregar al Excel
+    addWorksheet(wb, sheetName = nombre_hoja)
+    writeData(wb, sheet = nombre_hoja, df)
+  }
+  
+  ruta_excel <- file.path(ruta_base, excel_name)
+  saveWorkbook(wb, file = ruta_excel, overwrite = TRUE)
+  message(" Enriquecimientos exportados a: ", ruta_excel)
+}
+
+```
+
+# Gráficos de enriquecimiento GO
+
+```{r, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+
+## dotplot
+
+generar_dotplots <- function(ego_list, ruta_imagenes, showCategory = 10) {
+  dir.create(ruta_imagenes, showWarnings = FALSE, recursive = TRUE)
+
+  for (nombre in names(ego_list)) {
+    ego <- ego_list[[nombre]]
+
+    if (!is_enriched(ego)) {
+      message("⚠️  Saltando ", nombre, ": sin resultados para dotplot.")
+      next
+    }
+
+    # Título legible
+    nombre_limpio <- gsub("^(ego_|GO_|KEGG_|DO_|Reactome_)", "", nombre)
+    titulo <- paste("Enriquecimiento -", nombre_limpio)
+
+    # Rutas de salida
+    ruta_png <- file.path(ruta_imagenes, paste0(nombre_limpio, "_dotplot.png"))
+    ruta_pdf <- file.path(ruta_imagenes, paste0(nombre_limpio, "_dotplot.pdf"))
+
+    # Generar y guardar gráfico
+    dotplot_tmp <- dotplot(ego, showCategory = showCategory, split = ".sign", title = titulo) +
+      facet_grid(. ~ .sign) +
+      theme(
+        axis.text.x = element_text(size = 12, angle = 45, hjust = 1),
+        axis.text.y = element_text(size = 13),
+        plot.title = element_text(size = 20),
+        strip.text = element_text(size = 15),
+        legend.text = element_text(size = 12),
+        legend.title = element_text(size = 12)
+      )
+
+    ggsave(ruta_png, plot = dotplot_tmp, width = 10, height = 12, dpi = 300)
+    ggsave(ruta_pdf, plot = dotplot_tmp, width = 10, height = 12)
+
+    print(dotplot_tmp)
+  }
+}
+```
+
+```{r, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+
+generar_emapplot_up_down <- function(ego_list, ruta_imagenes, showCategory = 10) {
+  # Crear directorio si no existe
+  dir.create(ruta_imagenes, showWarnings = FALSE, recursive = TRUE)
+
+  print("Generando mapas de enriquecimiento (flexible: up/down/combinado)")
+
+  # Iterar sobre cada elemento de la lista de resultados de enriquecimiento
+  for (nombre in names(ego_list)) {
+    ego <- ego_list[[nombre]]
+
+    # --- Validación inicial del objeto ---
+    # 1. Verificar si es un objeto adecuado (enrichResult o gseaResult)
+    if (!is(ego, "gseaResult") && !is(ego, "enrichResult")) {
+         message("ℹ️  Saltando ", nombre, ": no es un objeto gseaResult o enrichResult válido.")
+         next
+    }
+    # 2. Verificar si el objeto tiene resultados iniciales
+    if (nrow(ego@result) == 0) {
+         message("⚠️  Saltando ", nombre, ": objeto de resultados inicial está vacío.")
+         next
+    }
+    # 3. Verificar si tiene la columna NES (necesaria para dividir up/down)
+    if (!"NES" %in% colnames(ego@result)) {
+      message("⚠️  Saltando ", nombre, ": el objeto no tiene columna NES (requerida para GSEA up/down).")
+      next
+    }
+
+    # --- Separar resultados UP y DOWN ---
+    result_df <- ego@result
+    up_result <- subset(result_df, NES > 0)
+    down_result <- subset(result_df, NES < 0)
+
+    hay_up <- nrow(up_result) > 0
+    hay_down <- nrow(down_result) > 0
+
+    # Si no hay ni up ni down después de filtrar por NES, saltar
+    if (!hay_up && !hay_down) {
+      message("ℹ️  Saltando ", nombre, ": sin términos UP ni DOWN significativos tras filtrar por NES.")
+      next
+    }
+
+    # --- Preparar objetos y gráficos condicionalmente ---
+    plot_up <- NULL
+    ego_up <- NULL
+    if (hay_up) {
+      ego_up <- ego # Crear copia para modificar
+      ego_up@result <- up_result
+      # Calcular similaridad solo si hay resultados UP
+      tryCatch({
+        ego_up <- pairwise_termsim(ego_up)
+        # Verificar si quedan términos después de pairwise_termsim
+        if (nrow(ego_up@result) > 0) {
+           plot_up <- emapplot(ego_up, showCategory = showCategory, color = "p.adjust", label_size = 1.8, layout = "fr", repel = TRUE) +
+             ggtitle("Upregulated") +
+             theme(plot.title = element_text(hjust = 0.5, size = 14, face = "bold"))
+        } else {
+           message("ℹ️  ", nombre, ": No quedaron términos UP después de pairwise_termsim.")
+           hay_up <- FALSE # Actualizar estado si pairwise_termsim eliminó todo
+           plot_up <- NULL
+        }
+      }, error = function(e) {
+         message("⚠️ Error en pairwise_termsim o emapplot para UP en ", nombre, ": ", e$message)
+         hay_up <- FALSE # Considerar que no hay gráfico UP si falla
+         plot_up <- NULL
+      })
+    }
+
+    plot_down <- NULL
+    ego_down <- NULL
+    if (hay_down) {
+      ego_down <- ego # Crear copia para modificar
+      ego_down@result <- down_result
+      # Calcular similaridad solo si hay resultados DOWN
+      tryCatch({
+        ego_down <- pairwise_termsim(ego_down)
+         # Verificar si quedan términos después de pairwise_termsim
+        if (nrow(ego_down@result) > 0) {
+          plot_down <- emapplot(ego_down, showCategory = showCategory, color = "p.adjust", label_size = 1.8, layout = "fr", repel = TRUE) +
+            ggtitle("Downregulated") +
+            theme(plot.title = element_text(hjust = 0.5, size = 14, face = "bold"))
+        } else {
+           message("ℹ️  ", nombre, ": No quedaron términos DOWN después de pairwise_termsim.")
+           hay_down <- FALSE # Actualizar estado
+           plot_down <- NULL
+        }
+      }, error = function(e) {
+         message("⚠️ Error en pairwise_termsim o emapplot para DOWN en ", nombre, ": ", e$message)
+         hay_down <- FALSE # Considerar que no hay gráfico DOWN si falla
+         plot_down <- NULL
+      })
+    }
+
+    # --- Combinar o seleccionar gráfico final ---
+    final_plot <- NULL
+    plot_title_suffix <- ""
+    plot_width <- 14 # Ancho por defecto para combinado
+    plot_height <- 8
+
+    if (hay_up && hay_down && !is.null(plot_up) && !is.null(plot_down)) {
+      # Caso 1: Ambos presentes y graficados correctamente
+      final_plot <- (plot_up + plot_down) + plot_layout(widths = c(1, 1))
+      plot_title_suffix <- "UP & DOWN"
+      message("✅ Generando gráfico combinado UP/DOWN para ", nombre)
+
+    } else if (hay_up && !is.null(plot_up)) {
+      # Caso 2: Solo UP presente y graficado
+      final_plot <- plot_up
+      plot_title_suffix <- "UP"
+      plot_width <- 8 # Más estrecho para un solo gráfico
+      message("✅ Generando gráfico solo UP para ", nombre)
+
+    } else if (hay_down && !is.null(plot_down)) {
+      # Caso 3: Solo DOWN presente y graficado
+      final_plot <- plot_down
+      plot_title_suffix <- "DOWN"
+      plot_width <- 8 # Más estrecho para un solo gráfico
+      message("✅ Generando gráfico solo DOWN para ", nombre)
+
+    } else {
+      # Caso 4: Ninguno pudo ser graficado (quizás por errores o filtros posteriores)
+      message("⚠️ No se generó ningún gráfico emapplot final para ", nombre, ". Saltando guardado.")
+      next # Saltar al siguiente elemento de la lista
+    }
+
+    # --- Añadir Título General y Guardar ---
+    nombre_limpio <- gsub("^(ego_|GO_|KEGG_|DO_|Reactome_)", "", nombre)
+    titulo_general <- paste("Mapa de Enriquecimiento", plot_title_suffix, "-", nombre_limpio)
+
+    # Añadir anotación del título general al gráfico final
+    final_plot_con_titulo <- final_plot +
+      plot_annotation(
+        title = titulo_general,
+        theme = theme(
+          plot.title = element_text(
+            size = 20,
+            face = "bold",
+            color = "#333333",
+            hjust = 0.5,
+            margin = margin(b = 20, t = 10), # Ajustar márgenes si es necesario
+            family = "sans"
+          )
+        )
+      )
+
+    # Guardar imagen
+    ruta_png <- file.path(ruta_imagenes, paste0(nombre_limpio, "_emapplot_", tolower(gsub(" & ", "_", plot_title_suffix)), ".png"))
+    ruta_pdf <- file.path(ruta_imagenes, paste0(nombre_limpio, "_emapplot_", tolower(gsub(" & ", "_", plot_title_suffix)), ".pdf"))
+    ggsave(ruta_png, final_plot_con_titulo, width = plot_width, height = plot_height, dpi = 400, bg = "white")
+    ggsave(ruta_pdf, final_plot_con_titulo, width = plot_width, height = plot_height, dpi = 400, bg = "white")
+
+    # Opcional: imprimir en la consola/dispositivo gráfico mientras se ejecuta
+    # print(final_plot_con_titulo)
+
+  } # Fin del bucle for
+
+  print("Proceso de generación de mapas de enriquecimiento finalizado.")
+}
+```
+
+
+```{r, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+generar_cnetplot_up_down_combinado <- function(ego_list, ruta_imagenes, showCategory = 10, label_size = 3, foldChange = NULL) {
+  dir.create(ruta_imagenes, showWarnings = FALSE, recursive = TRUE)
+
+  for (nombre in names(ego_list)) {
+    ego <- ego_list[[nombre]]
+
+    if (!is_enriched(ego)) {
+      message("⚠️  Saltando ", nombre, ": sin resultados para dotplot.")
+      next
+    }
+
+    if (!"NES" %in% colnames(ego@result)) {
+      message("⚠️  Saltando ", nombre, ": no tiene columna NES (no es GSEA).")
+      next
+    }
+
+    # Separar UP y DOWN
+    up <- ego; down <- ego
+    up@result <- subset(ego@result, NES > 0)
+    down@result <- subset(ego@result, NES < 0)
+
+    if (nrow(up@result) == 0 && nrow(down@result) == 0) {
+      message("⚠️  Sin términos significativos en ", nombre)
+      next
+    }
+
+    # Similaridad
+    up <- pairwise_termsim(up)
+    down <- pairwise_termsim(down)
+
+    # Gráfico UP
+    plot_up <- if (nrow(up@result) > 0) {
+      cnetplot(
+        up,
+        showCategory = showCategory,
+        foldChange = foldChange,
+        colorEdge = TRUE,
+        node_label = "all",
+        layout = "kk",
+        cex_label_category = label_size,
+        cex_label_gene = 0.8
+      ) +
+      ggtitle("Upregulated") +
+      theme_minimal(base_size = 13) +
+      theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+    } else {
+      ggplot() + theme_void() + ggtitle("No upregulated terms")
+    }
+
+    # Gráfico DOWN
+    plot_down <- if (nrow(down@result) > 0) {
+      cnetplot(
+        down,
+        showCategory = showCategory,
+        foldChange = foldChange,
+        colorEdge = TRUE,
+        node_label = "all",
+        layout = "kk",
+        cex_label_category = label_size,
+        cex_label_gene = 0.8
+      ) +
+      ggtitle("Downregulated") +
+      theme_minimal(base_size = 13) +
+      theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+    } else {
+      ggplot() + theme_void() + ggtitle("No downregulated terms")
+    }
+
+    # Título y guardado
+    nombre_limpio <- gsub("^(ego_|GO_|KEGG_|DO_|Reactome_)", "", nombre)
+    titulo_general <- paste("Red funcional -", nombre_limpio)
+
+    combinado <- (plot_up + plot_down) +
+      plot_layout(widths = c(1, 1)) +
+      plot_annotation(
+        title = titulo_general,
+        theme = theme(
+          plot.title = element_text(
+            size = 20, face = "bold", color = "#333333", hjust = 0.5,
+            family = "sans", margin = margin(b = 20, t = 10)
+          )
+        )
+      )
+
+    ruta_png <- file.path(ruta_imagenes, paste0(nombre_limpio, "_cnetplot.png"))
+    ruta_pdf <- file.path(ruta_imagenes, paste0(nombre_limpio, "_cnetplot.pdf"))
+    ggsave(ruta_png, combinado, width = 14, height = 8, dpi = 300)
+    ggsave(ruta_pdf, combinado, width = 14, height = 8, dpi = 300)
+    print(combinado)
+
+
+  }
+}
+
+
+```
+
+```{r, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+
+generar_barplots_nes <- function(ego_list, ruta_imagenes, top_n = 10) {
+  dir.create(ruta_imagenes, showWarnings = FALSE, recursive = TRUE)
+
+  for (nombre in names(ego_list)) {
+    ego <- ego_list[[nombre]]
+
+    if (!is_enriched(ego)) {
+      message("⚠️  Saltando ", nombre, ": sin resultados para dtplot.")
+      next
+    }
+    
+    if (!"NES" %in% colnames(as.data.frame(ego))) {
+      message("⚠️  Saltando ", nombre, ": no tiene columna NES (no es GSEA).")
+      next
+    }
+
+df_up <- as.data.frame(ego) %>%
+  filter(NES > 0) %>%
+  arrange(p.adjust) %>%
+  head(top_n)
+
+df_down <- as.data.frame(ego) %>%
+  filter(NES < 0) %>%
+  arrange(p.adjust) %>%
+  head(top_n)
+
+df <- bind_rows(df_up, df_down)
+
+df$Description <- df$Description %>%
+  str_trunc(80) %>%
+  str_wrap(width = 40)
+    if (nrow(df) == 0) {
+      message("⚠️  Sin términos en ", nombre)
+      next
+    }
+
+    nombre_limpio <- gsub("^(ego_|GO_|KEGG_|DO_|Reactome_)", "", nombre)
+    titulo <- paste("Enriquecimiento -", nombre_limpio)
+    eje_x <- gsub("_", " ", nombre_limpio)
+
+    plot <- ggplot(df, aes(x = reorder(Description, NES), y = NES, fill = p.adjust)) +
+      geom_bar(stat = "identity") +
+      coord_flip() +
+      theme_minimal(base_size = 14) +
+      labs(
+      title = titulo,
+      x = eje_x,
+      y = "Puntuación de Enriquecimiento Normalizado (NES)"
+      ) +
+      scale_fill_gradient(low = "#dd6765", high = "#3780ba") +
+      guides(fill = guide_colorbar(reverse = TRUE)) +
+      theme(
+      plot.background = element_rect(fill = "white", color = NA),
+      panel.background = element_rect(fill = "white", color = NA),
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 18),
+      axis.text.y = element_text(size = 12),
+      axis.text.x = element_text(size = 12),
+      axis.title = element_text(size = 14),
+      legend.title = element_text(size = 12),
+      legend.text = element_text(size = 10),
+
+      # lineas de la cuadricula
+      panel.grid.major.y = element_line(color = "gray", size = 0.1),  
+      panel.grid.major.x = element_line(color = "gray", size = 0.1),
+      panel.grid.minor.y = element_blank(),
+      panel.grid.minor.x = element_blank()
+
+      )
+
+    ruta_png <- file.path(ruta_imagenes, paste0(nombre_limpio, "_barplot.png"))
+    ruta_pdf <- file.path(ruta_imagenes, paste0(nombre_limpio, "_barplot.pdf"))
+    ggsave(ruta_png, plot = plot, width = 10, height = 10, dpi = 300)
+    ggsave(ruta_pdf, plot = plot, width = 10, height = 10, dpi = 300)
+    print(plot)
+
+    message("✅ Barplot guardado: ", ruta_png)
+  }
+}
+
+```
+
+```{r, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+### Ridgeplot
+
+ridgeplot_top10_up_down <- function(ego_list, ruta_imagenes = ".", label_size = 12) {
+  dir.create(ruta_imagenes, showWarnings = FALSE, recursive = TRUE)
+
+  for (nombre in names(ego_list)) {
+    ego <- ego_list[[nombre]]
+
+    if (!is_enriched(ego)) {
+      message("⚠️  Saltando ", nombre, ": sin resultados para ridgeplot.")
+      next
+    }
+
+    if (!"NES" %in% colnames(as.data.frame(ego))) {
+      message("⚠️ Saltando ", nombre, ": no tiene columna NES (no es objeto GSEA).")
+      next
+    }
+
+    df <- as.data.frame(ego)
+
+    df_up <- df %>%
+      filter(NES > 0) %>%
+      arrange(p.adjust) %>%
+      slice_head(n = 10)
+
+    df_down <- df %>%
+      filter(NES < 0) %>%
+      arrange(p.adjust) %>%
+      slice_head(n = 10)
+
+    df_top <- bind_rows(df_up, df_down)
+
+    if (nrow(df_top) == 0) {
+      message("⚠️ Sin términos significativos en ", nombre)
+      next
+    }
+
+
+    nombre_limpio <- gsub("^(ego_|GO_|KEGG_|DO_|Reactome_)", "", nombre)
+  
+    selected_ids <- df_top$ID
+
+    ego_subset <- ego
+    ego_subset@result <- ego@result[ego@result$ID %in% selected_ids, ]
+    ego_subset@geneSets <- ego@geneSets[selected_ids]
+
+    ruta_png <- file.path(ruta_imagenes, paste0(nombre_limpio, "_ridgeplot_top10.png"))
+
+
+    plot <-ridgeplot(ego_subset, showCategory = nrow(df_top), label_format = 40) +
+        labs(title = paste("Top 10 Up & Downregulated -", nombre_limpio)) +
+        theme_minimal(base_size = label_size) +
+        theme(
+          plot.title = element_text(hjust = 0.5, face = "bold"),
+          axis.text.y = element_text(size = label_size -1 ),
+          plot.background = element_rect(fill = "white", color = NA),
+          panel.background = element_rect(fill = "white", color = NA)
+        )
+    
+    ggsave(ruta_png, plot = plot, width = 10, height = 10, dpi = 300)
+    ruta_pdf <- file.path(ruta_imagenes, paste0(nombre_limpio, "_ridgeplot_top10.pdf"))
+    ggsave(ruta_pdf, plot = plot, width = 10, height = 10, dpi = 300)
+    print(plot)
+  }
+}
+
+```
+
+```{r}
+run_all <- function(counts_path, ruta_resultados, opcion) {
+
+  # Crear el directorio de resultados si no existe
+
+  if (!dir.exists(ruta_resultados)) {
+    dir.create(ruta_resultados, recursive = TRUE)
+  }
+  # 1. Obtener resultados de DESeq2
+  res_df <- get_deseq2(counts_path)
+
+  # 2. Obtener lista de genes
+  lista_genes <- get_lista_genes(res_df, opcion, ruta_resultados )
+
+  # 3. Enriquecimiento
+  enrich_list <- enrichment(lista_genes)
+  enrich_list_raw <- enrich_list
+
+  # 4. Procesar enriquecimiento
+  enrich_list <- procesar_enrichment(enrich_list)
+
+  # 5. Guardar resultados en Excel y TSV
+  save_ego_all(enrich_list_raw, ruta_resultados, excel_name = "enriquecimientos_RAW.xlsx")   # Raw
+  save_ego_all(enrich_list, ruta_resultados, excel_name = "enriquecimientos.xlsx") # "limpios"
+  
+
+  # 6. Generar gráficos
+  generar_dotplots(enrich_list, ruta_resultados)
+  generar_barplots_nes(enrich_list, ruta_resultados)
+  #generar_cnetplot_up_down_combinado(enrich_list, ruta_resultados)
+  #ridgeplot_top10_up_down(enrich_list, ruta_resultados)
+  generar_emapplot_up_down(enrich_list, ruta_resultados)
+
+
+}
+```
+
+### Directorios de trabajo
+
+```{r directories, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+dirwork <<- "/media/asus/Respaldo/Munitalab/graficos_nuevos_ejecucion_2/23_septiembre_clusterprofiler_DE/log2fc"
+setwd(dirwork)
+```
+
+### U5A vs CTRL 
+```{r a, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+run_all(
+  counts_path = "/media/asus/Respaldo/Munitalab/graficos_nuevos_ejecucion_2/graficos_deseq/deseq2_resultsA.csv", # ahora deseq
+  ruta_resultados = file.path(dirwork, "U5A"),
+  opcion = "log2FoldChange"
+)
+
+```
+
+### U5B vs CTRL
+
+```{r, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+
+run_all(
+  counts_path = "/media/asus/Respaldo/Munitalab/graficos_nuevos_ejecucion_2/graficos_deseq/deseq2_resultsB.csv", # ahora deseq
+  ruta_resultados = file.path(dirwork, "U5B"),
+  opcion = "log2FoldChange"
+
+)
+```
+### U5D vs CTRL
+```{r, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+
+run_all(
+  counts_path = "/media/asus/Respaldo/Munitalab/graficos_nuevos_ejecucion_2/graficos_deseq/deseq2_resultsD.csv", # ahora deseq
+  ruta_resultados = file.path(dirwork, "U5D"),
+  opcion = "log2FoldChange"
+)
+
+```
+### U5E vs CTRL
+
+```{r, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+run_all(
+  counts_path = "/media/asus/Respaldo/Munitalab/graficos_nuevos_ejecucion_2/graficos_deseq/deseq2_resultsE.csv", # ahora deseq
+  ruta_resultados = file.path(dirwork, "U5E"),
+  opcion = "log2FoldChange"
+)
+```
+
+### U5F vs CTRL
+```{r, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+run_all(
+  counts_path = "/media/asus/Respaldo/Munitalab/graficos_nuevos_ejecucion_2/graficos_deseq/deseq2_resultsF.csv", # ahora deseq
+  ruta_resultados = file.path(dirwork, "U5F"),
+  opcion = "log2FoldChange"
+)
+
+```
+
+### fin 
+```{r, message=FALSE, warning=FALSE, fig.width=10, fig.height=8}
+# Fin del análisis
+message("Análisis de enriquecimiento completado.")
+```
+

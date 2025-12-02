@@ -1,0 +1,6 @@
+sample_id,fastq,fastq2,condition,trimmed_fastq,trimmed_fastq2
+SRR2532315,/Data_tesis/SRR2532315_1.fastq.gz,/Data_tesis/SRR2532315_2.fastq.gz,Normal,,
+SRR2532316,/Data_tesis/SRR2532316_1.fastq.gz,/Data_tesis/SRR2532316_2.fastq.gz,Normal,,
+SRR2532360,/Data_tesis/SRR2532360_1.fastq.gz,/Data_tesis/SRR2532360_2.fastq.gz,Normal,,
+SRR2532361,/Data_tesis/SRR2532361_1.fastq.gz,/Data_tesis/SRR2532361_2.fastq.gz,Normal,,
+

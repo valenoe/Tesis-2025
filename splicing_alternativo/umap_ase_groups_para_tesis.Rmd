@@ -1,0 +1,624 @@
+---
+title: "umap version grupos"
+author: "Valery Chaparro"
+date: "2025-05-19"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+
+```{r}
+# Cargar librerías necesarias
+library(ggplot2)
+library(uwot)
+library(ggrepel)
+
+```
+
+```{r}
+psi_umap_text <- list(
+  es = list(
+    title = "Proyección UMAP de eventos de splicing alternativo",
+    legend = "Condiciones",
+    x = "Componente UMAP 1",
+    y = "Componente UMAP 2"
+  ),
+  en = list(
+    title = "UMAP projection of alternative splicing events",
+    legend = "Conditions",
+    x = "UMAP Component 1",
+    y = "UMAP Component 2"
+  )
+)
+```
+
+
+```{r}
+calcular_eventos_variables_por_grupo <- function(psi_matrix, sample_info, n_top_events = 1000, titulo3, titulo4) {
+  
+  
+  if(titulo4=="first_arcsine"){
+    cat("\nSe utilizará Arcsine Transformation antes del promedio del psi\n")
+    psi_matrix <- asin(sqrt(psi_matrix))
+    # reviara si esto fnciona bien, porque se supone que deberia colapsar con 0 y 1
+  } else {
+    cat("\n---NO SE USARÁ Arcsine Transformation antes del promedio del psi\n")
+  }
+  
+  
+  # Paso 1: Confirmar que los nombres de filas de psi_matrix coinciden con sample_info$sample
+  if (!all(rownames(psi_matrix) %in% sample_info$sample)) {
+    stop("Los nombres de las filas de psi_matrix no coinciden con sample_info$sample")
+  }
+  
+  # Paso 2: Obtener todas las condiciones únicas
+  condiciones <- unique(sample_info$condition)
+  cat("Condiciones identificadas:", paste(condiciones, collapse=", "), "\n")
+  
+  # Paso 3: Calcular PSI promedio por grupo para cada evento
+  cat("Calculando PSI promedio por grupo para cada evento...\n")
+  psi_promedio_por_grupo <- matrix(NA, nrow = length(condiciones), ncol = ncol(psi_matrix))
+  colnames(psi_promedio_por_grupo) <- colnames(psi_matrix)
+  rownames(psi_promedio_por_grupo) <- condiciones
+  
+  for (i in 1:length(condiciones)) {
+    cond <- condiciones[i]
+    # Obtener índices de muestras que pertenecen a esta condición
+    idx_muestras <- which(sample_info$condition == cond)
+    
+    # Calcular promedio para cada evento en este grupo
+    psi_promedio_por_grupo[i, ] <- colMeans(psi_matrix[idx_muestras, , drop = FALSE], na.rm = TRUE)
+  }
+  if(titulo3=="arcsine_sqrt"){
+    cat("\nSe utilizará Arcsine Transformation\n")
+    psi_promedio_por_grupo <- asin(sqrt(psi_promedio_por_grupo))
+    # reviara si esto fnciona bien, porque se supone que deberia colapsar con 0 y 1
+  } else {
+    cat("\n---NO SE USARÁ Arcsine Transformation\n")
+  }
+  # Paso 4: Calcular la varianza entre grupos para cada evento
+  cat("Calculando varianza entre grupos para cada evento...\n")
+  var_entre_grupos <- apply(psi_promedio_por_grupo, 2, var, na.rm = TRUE)
+  
+  # Paso 5: Seleccionar los n_top_events con mayor varianza entre grupos
+  cat("Seleccionando los", n_top_events, "eventos con mayor varianza entre grupos...\n")
+  # Asegurarse de no pedir más eventos de los disponibles
+  n_top_events <- min(n_top_events, length(var_entre_grupos))
+  top_var_event_indices <- order(var_entre_grupos, decreasing = TRUE)[1:n_top_events]
+  
+  # Calcular qué porcentaje de la varianza total representan estos eventos
+  total_variance <- sum(var_entre_grupos, na.rm = TRUE)
+  selected_events_variance <- sum(var_entre_grupos[top_var_event_indices], na.rm = TRUE)
+  variance_percentage <- (selected_events_variance / total_variance) * 100
+  
+  cat("Los", n_top_events, "eventos más variables entre grupos representan", 
+      round(variance_percentage, 2), "% de la varianza total entre grupos\n")
+  
+  # Paso 6: Devolver los índices y nombres de los eventos seleccionados
+  top_events <- colnames(psi_matrix)[top_var_event_indices]
+  
+  top_15_events <- head(top_events, 15)
+  
+  print(top_15_events)
+  
+  # psi_top_eventos <- psi_matrix[, top_var_event_indices, drop = FALSE]
+  # # Guardar la matriz de top eventos en disco
+  # write.csv(t(psi_top_eventos), file = paste0("psi_top_eventos_varianza_por_grupos_",n_top_events,"_sin_NS.csv"), row.names = TRUE)
+  # #print(head(top_events))
+  
+  # Devolver resultados
+  return(list(
+    indices = top_var_event_indices,
+    nombres_eventos = top_events,
+    varianza_por_evento = var_entre_grupos,
+    psi_promedio_por_grupo = psi_promedio_por_grupo,
+    varianza_explicada = variance_percentage,
+    top15 =top_15_events
+  ))
+}
+```
+
+```{r}
+# Función para realizar PCA
+# ejecutar_pca <- function(data_matrix, sample_info, my_colors = NULL, titulo = "PCA", suffix = "") {
+#   cat("\n--- Ejecutando PCA ---\n")
+#   
+#   # Asegurarse que la matriz es numérica
+#   mode(data_matrix) <- "numeric"
+#   
+#   # Realizar PCA
+#   pca_result <- prcomp(data_matrix, scale. = TRUE)
+#   
+#   # Calcular la varianza explicada por cada componente
+#   var_explicada <- (pca_result$sdev^2) / sum(pca_result$sdev^2) * 100
+#   
+#   # Preparar datos para ggplot
+#   pca_plot_data <- data.frame(
+#     PC1 = pca_result$x[, 1],
+#     PC2 = pca_result$x[, 2],
+#     condition = sample_info$condition,
+#     sample = rownames(sample_info)
+#   )
+#   
+#   # Verificar si hay colores definidos, si no, usar colores por defecto
+#   if (is.null(my_colors)) {
+#     my_colors <- c(
+#       "CTRL" = "#8e86de",
+#       "KO_U5A" = "#e25819",
+#       "KO_U5B" = "#5a7172", 
+#       "KO_U5D" = "#02d539",
+#       "KO_U5E" = "#6f18d7",
+#       "KO_U5F" = "#eb4b93"
+#     )
+#   }
+#   
+#   # Crear el plot PCA
+#   pca_plot <- ggplot(pca_plot_data, aes(x = PC1, y = PC2, color = condition)) +
+#     geom_point(size = 3, alpha = 0.9) +
+#     scale_color_manual(values = my_colors) +
+#     theme_minimal(base_size = 12) +
+#     theme(
+#       plot.title = element_text(hjust = 0.5, face = "bold"),
+#       plot.subtitle = element_text(hjust = 0.5),
+#       legend.title = element_text(face="bold")
+#     ) +
+#     labs(
+#       title = paste("PCA de eventos de splicing alternativos", suffix),
+#       subtitle = paste0("Varianza explicada: PC1 = ", round(var_explicada[1], 1), 
+#                        "%, PC2 = ", round(var_explicada[2], 1), "%")
+#     ) +
+#     xlab(paste0("PC1 (", round(var_explicada[1], 1), "%)")) +
+#     ylab(paste0("PC2 (", round(var_explicada[2], 1), "%)"))
+#   
+#   # Mostrar el gráfico
+#   print(pca_plot)
+#   
+#   # Guardar los archivos
+#   filename_base <- paste0("pca_", titulo)
+#   ggsave(paste0(filename_base, ".png"), pca_plot, width = 8, height = 6, dpi = 300)
+#   ggsave(paste0(filename_base, ".pdf"), pca_plot, width = 8, height = 6)
+#   
+#   # Devolver resultados para uso posterior si es necesario
+#   return(list(
+#     plot = pca_plot,
+#     data = pca_plot_data,
+#     pca_result = pca_result,
+#     varianza_explicada = var_explicada
+#   ))
+# }
+# 
+# # Ahora, modifica tu función run_umap_psi_analysis para incluir la llamada al PCA
+# run_umap_psi_analysis <- function(psi_matrix, sample_data, n_top_events = 1000, n_neighbors = 8, 
+#                                  min_dist = 0.1, random_seed = 123, my_colors = NULL,
+#                                  normalize = TRUE, titulo1, titulo2, titulo3 = "default", titulo4,
+#                                  tipo = "z", ejecutar_pca_tambien = TRUE) {
+#   
+#   # [Tu código existente hasta después de calcular la varianza por grupos]
+#   
+#   # Verificar si hay colores definidos, si no, usar colores por defecto
+#   if (is.null(my_colors)) {
+#     my_colors <- c(
+#       "CTRL" = "#8e86de",
+#       "KO_U5A" = "#e25819",
+#       "KO_U5B" = "#5a7172", 
+#       "KO_U5D" = "#02d539",
+#       "KO_U5E" = "#6f18d7",
+#       "KO_U5F" = "#eb4b93"
+#     )
+#   }
+#   
+#   cat("\n--- Ejecutando UMAP con", n_top_events, "eventos de splicing y", n_neighbors, "vecinos ---\n")
+#   
+#   # [Resto del código de limpieza y preparación...]
+#   
+#   # Calcular los eventos más variables entre grupos
+#   resultado_varianza <- calcular_eventos_variables_por_grupo(psi_filtrado, sample_data, n_top_events, titulo3, titulo4)
+#   
+#   # [El resto del código para ejecutar UMAP...]
+#   
+#   # Añadir una llamada a PCA si se solicita
+#   if (ejecutar_pca_tambien) {
+#     # Seleccionar solo los eventos con mayor varianza para el PCA
+#     psi_eventos_seleccionados <- psi_filtrado[, resultado_varianza$indices]
+#     
+#     # Aplicar la misma normalización que usamos para UMAP
+#     if (normalize & tipo == "z") {
+#       cat("Normalizando datos con Z-score para PCA...\n")
+#       psi_for_pca <- scale(psi_eventos_seleccionados)
+#     } else if (normalize & tipo == "arcoseno") {
+#       cat("Aplicando transformación arcoseno para PCA...\n")
+#       # Implementar la transformación arcoseno según lo definido anteriormente
+#       psi_for_pca <- psi_eventos_seleccionados  # Reemplazar con la transformación adecuada
+#     } else {
+#       # Sin normalización
+#       cat("Usando datos sin normalizar para PCA...\n")
+#       psi_for_pca <- psi_eventos_seleccionados
+#     }
+#     
+#     # Título para el PCA
+#     pca_titulo <- paste(titulo1, titulo2, "top", n_top_events, "eventos")
+#     
+#     # Ejecutar PCA
+#     pca_result <- ejecutar_pca(psi_for_pca, sample_data, my_colors, pca_titulo)
+#   } else {
+#     pca_result <- NULL
+#   }
+#   
+#   # Devolver resultados incluyendo PCA si se realizó
+#   return(list(
+#     umap_plot = umap_plot,  # Asumiendo que esto existe en tu código original
+#     umap_data = umap_plot_data,  # Asumiendo que esto existe en tu código original
+#     umap_coords = umap_result,  # Asumiendo que esto existe en tu código original
+#     pca_result = pca_result,
+#     variance_explained = resultado_varianza$varianza_explicada
+#   ))
+# }
+```
+
+
+
+```{r}
+# Función para ejecutar UMAP con datos de PSI (valores de 0 a 1)
+run_umap_psi_analysis <- function(
+    psi_matrix, 
+    sample_data, 
+    n_top_events = 1000, 
+    n_neighbors = 8,
+    min_dist = 0.1, 
+    random_seed = 123, 
+    my_colors = NULL, 
+    normalize = TRUE, 
+    titulo1, 
+    titulo2,
+    titulo3,
+    titulo4, 
+    tipo = "z",
+    lang = c("es","en")) {
+  
+  lang <- match.arg(lang)
+  
+  # Verificar si hay colores definidos, si no, usar colores por defecto
+  if (is.null(my_colors)) {
+    my_colors <- c(
+      "CTRL" = "#2E86AB",
+      "KO U5A" = "#e25819",
+      "KO U5B" = "#5a7172", 
+      "KO U5D" = "#02d539",
+      "KO U5E" = "#6f18d7",
+      "KO U5F" = "#eb4b93"
+    )
+  } else {
+    # si vienen como "KO_U5A", limpiamos a "KO U5A"
+    names(my_colors) <- gsub("_", " ", names(my_colors))
+  }
+  
+  cat("\n--- Ejecutando UMAP con", n_top_events, "eventos de splicing y", n_neighbors, "vecinos ---\n")
+  
+  # Verificar y tratar valores NA o "NS"
+  if (any(psi_matrix == "NS", na.rm = TRUE)) {
+    cat("Convirtiendo valores 'NS' a NA...\n")
+    psi_matrix[psi_matrix == "NS"] <- NA
+  }
+  
+  # Asegurarse que la matriz sea numérica
+  mode(psi_matrix) <- "numeric"
+  
+  # Filtrar columnas (eventos) con NA
+  cols_sin_na <- colSums(is.na(psi_matrix)) == 0
+  psi_filtrado <- psi_matrix[, cols_sin_na]
+  
+  cat("Eventos originales:", ncol(psi_matrix), "\n")
+  cat("Eventos después de eliminar columnas con NA/NS:", ncol(psi_filtrado), "\n")
+  
+  # ------ hasta aquí el es filtrado por NS ------ 
+  # En el script anterior empieza el calculo de varianza para las 24 muestras
+  # en este caso se va a llmaara una funcion que lo haga por grupo
+  
+  # Paso 1: Calcular los eventos más variables entre grupos
+  resultado_varianza <- calcular_eventos_variables_por_grupo(psi_filtrado, sample_data, n_top_events, titulo3, titulo4)
+  
+  # Esta funcion retirna los siguentes datos:
+    # indices = top_var_event_indices, Reemplazando a "top_var_event_indices"
+    # nombres_eventos = top_events, Reemplazando a "psi_top_events"
+    # varianza_por_evento = var_entre_grupos,   Reemplazando a "event_variances"
+    # psi_promedio_por_grupo = psi_promedio_por_grupo, Este es nuevo
+    # varianza_explicada = variance_percentage Reemplazando a "variance_percentage", pero este ya se imprime, asi que no lo neecsitamos 
+  
+  # Paso 2: Seleccionar solo esos eventos de tus datos originales
+  psi_eventos_seleccionados <- psi_filtrado[, resultado_varianza$indices]
+  
+  cat("\ntratar de imprimir evento seleccionado\n")
+  #print(head(t(psi_eventos_seleccionados), 10))
+  
+  # Paso 3: Aplicar Z-score a estos eventos
+   # Normalizar los datos si se solicita
+  if (normalize & tipo == "z") {
+    cat("Normalizando datos con Z-score...\n")
+    psi_top_events <- scale(psi_eventos_seleccionados)
+  } else if (normalize & tipo == "media"){
+    psi_top_events <- sweep(psi_eventos_seleccionados, 2, colMeans(psi_eventos_seleccionados, na.rm = TRUE), "-")
+  } else {
+    # Sin normalización
+    cat("Usando datos sin normalizar...\n")
+  }
+  
+  # ----- todo estos es antes del umap, entonecs voy a poner 2 opciones  ----
+  # 1 PCA
+  
+  #ejecutar_pca(psi_top_events, sample_data, my_colors, titulo = "PCA", suffix =titulo3) 
+  
+  # 2 umap tal como esta 
+  
+  # luego viene lo mismoo de antes 
+    # Ejecutar UMAP
+  set.seed(random_seed) # Para reproducibilidad
+  umap_result <- uwot::umap(
+    psi_top_events,
+    n_neighbors = n_neighbors,
+    min_dist = min_dist,
+    metric = "euclidean",
+    verbose = TRUE
+  )
+  
+  cond_clean <- gsub("_", " ", as.character(sample_data$condition))
+  # Preparar datos para ggplot
+  umap_plot_data <- data.frame(
+    UMAP1 = umap_result[, 1],
+    UMAP2 = umap_result[, 2],
+    #condition = sample_data$condition,
+    condition = cond_clean,
+    sample = rownames(sample_data)
+  )
+  
+  umap_plot_data$condition <- factor(umap_plot_data$condition, levels = names(my_colors))
+  umap_plot_data$sample_label <- umap_plot_data$sample
+  
+  # Crear el plot UMAP
+  umap_plot <- ggplot(umap_plot_data, aes(x = UMAP1, y = UMAP2, 
+                                          color = condition)) +
+    geom_point(size = 4.5, alpha = 0.95) +
+    geom_text_repel(aes(label = sample_label),
+                             size = 3.2, max.overlaps = 20, seed = random_seed, show.legend = FALSE) +
+    scale_color_manual(name = psi_umap_text[[lang]]$legend, values = my_colors) +   
+    labs(
+      title = psi_umap_text[[lang]]$title,
+      x = psi_umap_text[[lang]]$x,
+      y = psi_umap_text[[lang]]$y
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      plot.title = element_text(hjust = 0.5, face = "bold"),
+      plot.subtitle = element_text(hjust = 0.5),
+      legend.title = element_text(face="bold")
+  ) 
+  
+ 
+  
+  # Mostrar el gráfico
+  print(umap_plot)
+  
+  # Guardar los archivos
+  filename_base <- paste0("umap_psi_top_", n_top_events, "_var_events_", n_neighbors, "_neighbors_", titulo1, "_dPSI_", titulo2, titulo3, titulo4, "_",lang)
+  ggsave(paste0(filename_base, ".png"), umap_plot, width = 8, height = 6, dpi = 300, bg = "white")
+  ggsave(paste0(filename_base, ".pdf"), umap_plot, width = 8, height = 6)
+  
+  print(resultado_varianza$top15)
+  
+  # Devolver resultados para uso posterior si es necesario
+  return(list(
+    plot = umap_plot,
+    data = umap_plot_data,
+    umap_coords = umap_result,
+    variance_explained = resultado_varianza$varianza_explicada,
+    nombres_eventos = resultado_varianza$nombres_eventos,
+    top15 = resultado_varianza$top15
+  ))
+}
+```
+
+```{r}
+ordenar_data <- function(data){
+  
+  # Extraer solo las columnas numéricas de PSI
+# Asumiendo que las primeras 2 columnas son ID y tipo de evento, y el resto son valores PSI
+psi_matrix <- as.matrix(data[, 3:26])  # Ajusta estos índices según tu estructura
+
+  colnames(psi_matrix) <- gsub("^a?PSI_", "", colnames(psi_matrix))
+
+# Opcionalmente, puedes darle nombres a las filas
+rownames(psi_matrix) <- data$ID_region  # Asumiendo que tienes una columna llamada "ID_region"
+
+# Para el análisis UMAP necesitamos los datos transpuestos (muestras en filas, eventos en columnas)
+psi_t <- t(psi_matrix)
+  return(psi_t)
+}
+```
+
+```{r}
+
+# Cargar los datos de PSI (ajusta el nombre del archivo según corresponda)
+data_00 <- read.csv("../Eventos_PSI_Filtrados_Con_Info_Completa_psi_00.csv")
+psi_t_00 <- ordenar_data(data_00)
+ntop = 1000
+
+# Crear un dataframe con información de las muestras
+sample_info <- data.frame(
+  sample = rownames(psi_t_00),
+  condition = c(
+    rep("CTRL", 4),
+    rep("KO_U5A", 4),    
+    rep("KO_U5B", 4),    
+    rep("KO_U5D", 4),    
+    rep("KO_U5E", 4),
+    rep("KO_U5F", 4)
+  )
+)
+rownames(sample_info) <- sample_info$sample
+
+# Definir colores
+my_colors <- c(
+  "CTRL" = "#2E86AB",
+  "KO_U5A" = "#e25819",
+  "KO_U5B" = "#5a7172",
+  "KO_U5D" = "#02d539",
+  "KO_U5E" = "#6f18d7",
+  "KO_U5F" = "#eb4b93"
+)
+
+
+
+
+
+
+```
+
+```{r}
+# Ejecutar UMAP con normalización Z-score
+# umap_result_z <- run_umap_psi_analysis(
+#   psi_t_00, 
+#   sample_info,
+#   n_top_events = ntop, 
+#   n_neighbors = 6,
+#   min_dist = 0.1,
+#   random_seed = 123, 
+#   my_colors = my_colors,
+#   normalize = TRUE,
+#   titulo1 = "escalado_z_score", 
+#   titulo2 = "0",
+#   titulo3 = "arcsine_sqrt",
+#   titulo4= "",
+#   tipo = "z"
+# )
+```
+
+```{r}
+# Ejecutar UMAP con normalización Z-score
+# umap_result_z <- run_umap_psi_analysis(
+#   psi_t_00, 
+#   sample_info,
+#   n_top_events = ntop, 
+#   n_neighbors = 6,
+#   min_dist = 0.1,
+#   random_seed = 123, 
+#   my_colors = my_colors,
+#   normalize = TRUE,
+#   titulo1 = "escalado_z_score", 
+#   titulo2 = "0",
+#   titulo3 = "",
+#   titulo4 = "first_arcsine",
+#   tipo = "z"
+# )
+
+#
+```
+
+```{r}
+# Ejecutar UMAP con normalización Z-score
+umap_result_z <- run_umap_psi_analysis(
+  psi_t_00, 
+  sample_info,
+  n_top_events = ntop, 
+  n_neighbors = 6,
+  min_dist = 0.1,
+  random_seed = 123, 
+  my_colors = my_colors,
+  normalize = TRUE,
+  titulo1 = "escalado_z_score", 
+  titulo2 = "0",
+  titulo3 = "",
+  titulo4 = "",
+  tipo = "z",
+  "es"
+)
+
+umap_result_z <- run_umap_psi_analysis(
+  psi_t_00, 
+  sample_info,
+  n_top_events = ntop, 
+  n_neighbors = 6,
+  min_dist = 0.1,
+  random_seed = 123, 
+  my_colors = my_colors,
+  normalize = TRUE,
+  titulo1 = "escalado_z_score", 
+  titulo2 = "0",
+  titulo3 = "",
+  titulo4 = "",
+  tipo = "z",
+  "en"
+)
+
+#
+```
+
+```{r}
+# Ejecutar UMAP con normalización Z-score
+umap_result_z <- run_umap_psi_analysis(
+  psi_t_00, 
+  sample_info,
+  n_top_events = 1500, 
+  n_neighbors = 6,
+  min_dist = 0.1,
+  random_seed = 123, 
+  my_colors = my_colors,
+  normalize = TRUE,
+  titulo1 = "escalado_z_score", 
+  titulo2 = "0",
+  titulo3 = "",
+  titulo4 = "",
+  tipo = "z",
+  "es"
+)
+
+eventos_seleccionados_completos <- data_00[data_00$ID_region %in% umap_result_z$nombres_eventos, ]
+
+# Guardar con toda la información
+write.csv(eventos_seleccionados_completos, 
+          file = "psi_top_eventos_completos_1500_sin_NS_es.csv", 
+          row.names = FALSE)
+
+print(length(umap_result_z$top15))
+
+writeLines(umap_result_z$top15, "top15.txt")
+
+
+
+```
+
+```{r}
+umap_result_z <- run_umap_psi_analysis(
+  psi_t_00, 
+  sample_info,
+  n_top_events = 1500, 
+  n_neighbors = 6,
+  min_dist = 0.1,
+  random_seed = 123, 
+  my_colors = my_colors,
+  normalize = TRUE,
+  titulo1 = "escalado_z_score", 
+  titulo2 = "0",
+  titulo3 = "",
+  titulo4 = "",
+  tipo = "z",
+  "en"
+)
+
+# Recuperar los datos originales completos (con columnas de ID y tipo de evento)
+eventos_seleccionados_completos <- data_00[data_00$ID_region %in% umap_result_z$nombres_eventos, ]
+
+# Guardar con toda la información
+write.csv(eventos_seleccionados_completos, 
+          file = "psi_top_eventos_completos_1500_sin_NS_en.csv", 
+          row.names = FALSE)
+
+#
+```
+
+
+
